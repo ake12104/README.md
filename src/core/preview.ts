@@ -1,7 +1,7 @@
 // Vorschau der Universal-Eingabe: erkannte Positionen bearbeiten, KI-Ergebnisse einbinden, in Einträge umwandeln.
 // Regel „immer gleiche Werte“: Treffer in „Meine Lebensmittel“ nutzen stets die gespeicherten Werte (CLAUDE.md §8).
-import type { ActivityEntry, ActivityRole, BaseUnit, CatalogFood, DayType, Food, Nutrients, Serving, TrainingSession } from '../types';
-import { getActivity, netActivityKcal, resolveActivityRoles, type ActivityDraft } from './activities';
+import type { ActivityEntry, ActivityRole, BaseUnit, CatalogFood, Food, Intensity, Nutrients, PlannedSession, Serving } from '../types';
+import { getActivity, metFor, netActivityKcal, resolveDayActivities, type ActivityDraft } from './activities';
 import { cleanFoodDraft, convertAmount, gramsPerUnit, type FoodDraft, type FoodLogItem, type FoodRef } from './foods';
 import { buildFoodCandidates, matchCandidates, type MatchResult } from './matching';
 import { roundNutrients, scaleNutrients } from './nutrition';
@@ -29,6 +29,8 @@ export interface PreviewFood {
   unit: string;
   grams: number;
   estimated: boolean;
+  /** Menge wie beim letzten Eintrag (keine Menge angegeben). */
+  fromLast?: boolean;
   confidence: 'high' | 'medium' | 'none';
   alternatives: MatchResult[];
   include: boolean;
@@ -42,14 +44,26 @@ export interface PreviewActivity {
   name: string;
   durationMin: number;
   met: number;
+  intensity: Intensity;
   kcal: number;
+  /** kcal laut Sportuhr (aus dem Plan übernommen) – bleibt beim Ändern der Dauer nicht bestehen. */
+  kcalManual: boolean;
   role: ActivityRole;
   include: boolean;
   known: boolean;
   estimated: boolean;
 }
 
-export type PreviewItem = PreviewFood | PreviewActivity;
+/** Schrittzahl des Tages („9500 Schritte“) – ersetzt einen bisherigen Wert. */
+export interface PreviewSteps {
+  kind: 'steps';
+  key: string;
+  raw: string;
+  steps: number;
+  include: boolean;
+}
+
+export type PreviewItem = PreviewFood | PreviewActivity | PreviewSteps;
 
 export interface PreviewContext {
   foods: Food[];
@@ -91,21 +105,21 @@ function fromParsedFood(p: ParsedFood, ctx: PreviewContext): PreviewFood {
   const ref = p.match ? refFromMatch(p.match) : null;
   return {
     kind: 'food', key: nextKey(), raw: p.raw, query: p.query, ref, info: ref ? lookupRef(ref, ctx) : null,
-    amount: p.amount, unit: p.unit, grams: p.grams, estimated: p.unitEstimated,
+    amount: p.amount, unit: p.unit, grams: p.grams, estimated: p.unitEstimated, fromLast: p.amountFromLast || undefined,
     confidence: p.confidence, alternatives: p.alternatives, include: true,
   };
 }
 
 export function previewFromParse(res: ParseResult, ctx: PreviewContext): PreviewItem[] {
-  return res.items.map((it) =>
-    it.kind === 'food'
-      ? fromParsedFood(it, ctx)
-      : {
-          kind: 'activity', key: nextKey(), raw: it.raw, activityId: it.activityId, name: it.name,
-          durationMin: Math.round(it.durationMin), met: it.met, kcal: Math.round(it.kcal), role: 'auto',
-          include: true, known: it.known, estimated: it.durationEstimated,
-        },
-  );
+  return res.items.map((it): PreviewItem => {
+    if (it.kind === 'food') return fromParsedFood(it, ctx);
+    if (it.kind === 'steps') return { kind: 'steps', key: nextKey(), raw: it.raw, steps: it.steps, include: true };
+    return {
+      kind: 'activity', key: nextKey(), raw: it.raw, activityId: it.activityId, name: it.name,
+      durationMin: Math.round(it.durationMin), met: it.met, intensity: it.intensity, kcal: Math.round(it.kcal), kcalManual: it.kcalManual,
+      role: 'auto', include: true, known: it.known, estimated: it.durationEstimated,
+    };
+  });
 }
 
 /** Nährwerte einer Vorschau-Position (null, solange das Lebensmittel unbekannt ist). */
@@ -117,9 +131,9 @@ export function previewNutrients(item: PreviewFood): Nutrients | null {
 export function setFoodAmount(item: PreviewFood, amount: number, unit: string): PreviewFood {
   const food = item.info ?? { servings: [], baseUnit: 'g' as BaseUnit };
   const per = gramsPerUnit(food, unit);
-  if (per != null) return { ...item, amount, unit, grams: amount * per, estimated: false };
+  if (per != null) return { ...item, amount, unit, grams: amount * per, estimated: false, fromLast: undefined };
   const prevPer = item.amount > 0 ? item.grams / item.amount : 100;
-  return { ...item, amount, unit, grams: amount * prevPer };
+  return { ...item, amount, unit, grams: amount * prevPer, fromLast: undefined };
 }
 
 /** Anderes Lebensmittel wählen (Alternative, manuell, KI). Menge bleibt, wenn die Einheit passt. */
@@ -137,32 +151,47 @@ export function setFoodRef(item: PreviewFood, ref: FoodRef, ctx: PreviewContext)
 
 export function setActivityDuration(item: PreviewActivity, durationMin: number, weightKg: number): PreviewActivity {
   const d = Math.max(1, Math.round(durationMin));
-  return { ...item, durationMin: d, kcal: Math.round(netActivityKcal(item.met, weightKg, d)), estimated: false };
+  return { ...item, durationMin: d, kcal: Math.round(netActivityKcal(item.met, weightKg, d)), kcalManual: false, estimated: false };
 }
 
-/** Welche Aktivitäten zählen als Haupttraining? Bestehende Einträge des Tages zuerst (§4.6). */
-export function previewRoles(items: PreviewActivity[], existing: ActivityEntry[], dayType: DayType, session: TrainingSession): Map<string, boolean> {
+export function setActivityIntensity(item: PreviewActivity, intensity: Intensity, weightKg: number): PreviewActivity {
+  const met = item.known ? metFor(item.activityId, intensity) : item.met;
+  return { ...item, intensity, met, kcal: Math.round(netActivityKcal(met, weightKg, item.durationMin)), kcalManual: false };
+}
+
+/**
+ * Welche Aktivitäten zählen als Haupttraining (ersetzen eine geplante Einheit)? Bestehende Einträge
+ * des Tages zuerst (§4.6). Liefert pro Vorschau-Position die ersetzte Einheit bzw. null (= Extra-Sport).
+ */
+export function previewRoles(items: PreviewActivity[], existing: ActivityEntry[], sessions: PlannedSession[], skipped: readonly string[] = []): Map<string, boolean> {
   const fake: ActivityEntry[] = items.map((a, i) => ({
     id: a.key, createdAt: Number.MAX_SAFE_INTEGER - 1000 + i, updatedAt: 0, kind: 'activity', date: '', activityId: a.activityId,
     name: a.name, durationMin: a.durationMin, kcal: a.kcal, role: a.role,
   }));
-  const resolved = resolveActivityRoles([...existing.filter((e) => !e.deleted), ...fake], dayType, session);
-  return new Map(resolved.filter((r) => fake.some((f) => f.id === r.entry.id)).map((r) => [r.entry.id, r.countsAsMain]));
+  const day = resolveDayActivities([...existing.filter((e) => !e.deleted), ...fake], sessions, skipped);
+  const keys = new Set(fake.map((f) => f.id));
+  return new Map(day.activities.filter((r) => keys.has(r.entry.id)).map((r) => [r.entry.id, r.countsAsMain]));
 }
 
 /** Bestätigte Positionen → Store-Eingaben. Unaufgelöste Lebensmittel werden übersprungen. */
-export function toLogItems(items: PreviewItem[]): { foods: FoodLogItem[]; activities: ActivityDraft[] } {
+export function toLogItems(items: PreviewItem[]): { foods: FoodLogItem[]; activities: ActivityDraft[]; steps: number | null } {
   const foods: FoodLogItem[] = [];
   const activities: ActivityDraft[] = [];
+  let steps: number | null = null;
   for (const it of items) {
     if (!it.include) continue;
     if (it.kind === 'food') {
       if (it.ref && it.grams > 0) foods.push({ food: it.ref, amount: it.amount, unit: it.unit, grams: it.grams });
+    } else if (it.kind === 'steps') {
+      if (it.steps > 0) steps = it.steps;
     } else if (it.durationMin > 0) {
-      activities.push({ activityId: it.activityId, name: it.name, durationMin: it.durationMin, met: it.met, kcal: it.kcal, role: it.role });
+      activities.push({
+        activityId: it.activityId, name: it.name, durationMin: it.durationMin, met: it.met, intensity: it.intensity,
+        kcal: it.kcal, kcalManual: it.kcalManual || undefined, role: it.role,
+      });
     }
   }
-  return { foods, activities };
+  return { foods, activities, steps };
 }
 
 export const unresolvedCount = (items: PreviewItem[]): number => items.filter((i) => i.include && i.kind === 'food' && !i.ref).length;
@@ -238,8 +267,8 @@ export function aiActivityToPreview(ai: AiActivityLike, weightKg: number): Previ
   const duration = Math.max(1, Math.round(ai.durationMin));
   return {
     kind: 'activity', key: nextKey(), raw: ai.original, activityId: def ? def.id : 'custom', name: def?.name ?? ai.name,
-    durationMin: duration, met, kcal: Math.round(netActivityKcal(met, weightKg, duration)), role: 'auto',
-    include: true, known: !!def, estimated: false,
+    durationMin: duration, met, intensity: 'normal', kcal: Math.round(netActivityKcal(met, weightKg, duration)), kcalManual: false,
+    role: 'auto', include: true, known: !!def, estimated: false,
   };
 }
 
@@ -249,6 +278,6 @@ export function previewFromAi(ai: { foods: AiFoodLike[]; activities: AiActivityL
 
 /** Ist das Ergebnis lokal „gut genug“? (alle Lebensmittel sicher erkannt) */
 export function previewIsConfident(items: PreviewItem[]): boolean {
-  return items.every((i) => i.kind === 'activity' || (i.ref !== null && i.confidence === 'high' && !i.estimated));
+  return items.every((i) => i.kind !== 'food' || (i.ref !== null && i.confidence === 'high' && !i.estimated));
 }
 

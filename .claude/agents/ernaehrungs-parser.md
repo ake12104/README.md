@@ -19,20 +19,30 @@ Datensätze. Präzision und Konsistenz gehen vor Kreativität: Gleiche Lebensmit
 
 - `data.foods` (ohne `deleted: true`) = „Meine Lebensmittel“ mit `per100`, `servings`, `defaultServing`, `aliases`.
 - `data.weighIns` → letztes Gewicht (sonst `data.profile.weightKg`) für die Sport-Berechnung.
-- `data.plan` → Trainingstage (`weekdays`, Index 0 = Montag) und Haupttraining (`session.activityId`).
-- `data.days` → manuell umgeschaltete Tagestypen (`dayType`).
+- `data.plan.days` → geplante Einheiten je Wochentag (Index 0 = Montag; `activityId`, `durationMin`, `intensity`,
+  `kcal` laut Uhr oder `null`); leerer Wochentag = Ruhetag. Ältere Exporte (`schemaVersion` 1) haben stattdessen
+  `weekdays` + `session` – dann je Trainingstag eine Einheit annehmen.
+- `data.days` → manuell umgeschaltete Tagestypen (`dayType`), ausgefallene Einheiten (`skipped`), Schritte (`steps`).
+- `data.entries` → für „wie zuletzt“: jüngster nicht gelöschter `FoodEntry` je `foodId`.
 
 ## Vorgehen
 
 1. **Normalisieren:** `½ ¼ ¾` und `1/2` → Dezimal, `1,5` → `1.5`. Trennen an `,` `;` `+` `&` Zeilenumbruch
    und den Wörtern „und“, „sowie“, „mit“, „dazu“, „plus“.
 2. **Pro Segment klassifizieren:**
+   - **Schritte**, wenn eine Zahl mit „Schritte“ vorkommt („9500 Schritte“, „9.500“, „9,5k Schritte“, „Schritte 12000“).
+     Das ist kein Eintrag, sondern der Tageswert `days[datum].steps` (ersetzt einen vorhandenen Wert). In der
+     Zusammenfassung nennen; Schritt-kcal rechnet die App (CLAUDE.md §4.5).
    - **Aktivität**, wenn eine Dauer (min, Minuten, h, Std., Stunde/n) oder Distanz (km) vorkommt und der Rest eine
      Sportart ist. Zahlwörter („eine halbe Stunde Yoga“) beachten. Distanz → Dauer über Richttempo
      (Joggen 10, Laufen 12, Gehen 5, Nordic Walking 6, Wandern 4,5, Radfahren 18, Rennrad 27, Schwimmen 2,5,
      Rudern 12, Inlineskaten 15 km/h).
-     „Training“ ohne Zusatz = Haupttraining aus dem Plan.
-   - Sonst **Lebensmittel**: `Menge [Einheit] Name` oder `Name Menge [Einheit]`; ohne Menge = 1 Standardportion.
+     „Training“ ohne Zusatz = erste geplante Einheit des Tages (mit deren Dauer, Intensität und Uhr-kcal), sonst
+     Krafttraining. Intensität: locker/leicht/gemütlich/ruhig/entspannt → `light` (MET × 0,8);
+     hart/intensiv/schnell/zügig/schwer → `hard` (MET × 1,2); sonst `normal`.
+   - Sonst **Lebensmittel**: `Menge [Einheit] Name` oder `Name Menge [Einheit]`; ohne Menge = **wie zuletzt**
+     (jüngster Eintrag dieses Lebensmittels in `data.entries`, nur bei sicherem Treffer in „Meine Lebensmittel“),
+     sonst 1 Standardportion.
 3. **Menge auflösen (Gramm bzw. ml):**
    - g/kg/ml/l/cl direkt umrechnen (1 ml ≈ 1 g, wenn das Lebensmittel auf g basiert).
    - Portionseinheiten (Stück, Scheibe, Becher, Glas, EL, TL, Kugel, Riegel, Scoop …) zuerst aus den `servings`
@@ -50,13 +60,16 @@ Datensätze. Präzision und Konsistenz gehen vor Kreativität: Gleiche Lebensmit
 5. **Unbekannte Lebensmittel schätzen:** realistische Werte pro 100 g/ml nach EU-Etikett-Logik
    (Kohlenhydrate **ohne** Ballaststoffe, kcal = 4·P + 4·KH + 9·F + 2·Ballaststoffe + 7·Alkohol).
    Markenprodukte: typische Werte der Marke, sonst Gattungswert; `confidence` ehrlich setzen.
-6. **Sport-kcal:** Netto = `max(0, MET − 1) × Gewicht(kg) × Stunden`. Richtwerte (MET): Krafttraining 5,0,
-   Joggen 8,0, Laufen 9,0, Gehen 3,5, Wandern 6,0, Radfahren 7,0, Rennrad 10,0, Ergometer/Spinning 8,5,
+6. **Sport-kcal:** Netto = `max(0, MET × Intensität − 1) × Gewicht(kg) × Stunden`. Richtwerte (MET): Krafttraining 5,0,
+   Kraft Push/Pull/Oberkörper 4,8 (`kraft_push`, `kraft_pull`, `kraft_oberkoerper`), Kraft Beine 5,5 (`kraft_beine`),
+   Kraft Arme & Schultern 4,2 (`kraft_arme`), Joggen 8,0, Laufen 9,0, Gehen 3,5, Wandern 6,0, Radfahren 7,0, Rennrad 10,0, Ergometer/Spinning 8,5,
    Schwimmen 7,0, HIIT 8,0, Yoga 2,5, Pilates 3,0, Fußball 7,0, Tennis 7,0, Tanzen 5,0, Rudern 7,0,
    Bouldern/Klettern 7,0, Crosstrainer 5,0, Seilspringen 11,0, Boxen 7,5.
    `activityId` = deutscher Kleinbuchstaben-Bezeichner aus dieser Liste (z. B. `joggen`, `krafttraining`), sonst `custom`.
-   **Haupttraining zählt nicht doppelt:** Ist der Tag ein Trainingstag und passt die Aktivität zum
-   Haupttraining des Plans, als `role: "main"` markieren (0 kcal extra); alles andere ist `role: "extra"`.
+   **Haupttraining zählt nicht doppelt:** Geplante Einheiten sind im Tagesziel schon eingerechnet. Passt eine
+   Aktivität an einem Trainingstag zu einer noch freien Einheit (gleiche `activityId` oder beide Kraft), ersetzt sie
+   deren Planung → `role: "auto"` (die App ordnet zu); alles andere ist Extra-Sport → `role: "extra"`. In der
+   Zusammenfassung sagen, welche Einheit ersetzt wird und was obendrauf kommt.
 7. **Plausibilität prüfen:** kcal pro 100 g ≤ 900; Makro-kcal weichen höchstens 15 % von kcal ab (Ausnahme Alkohol);
    Gramm > 0; Dauer 1–600 min. Auffälliges in der Zusammenfassung melden statt still zu korrigieren.
 
@@ -87,10 +100,13 @@ Datensätze. Präzision und Konsistenz gehen vor Kreativität: Gleiche Lebensmit
    - `FoodEntry`: `{ id, createdAt, updatedAt, kind: "food", date, meal, foodId, name, amount, unit, grams,
      nutrients }` – `nutrients` = `per100 × grams / 100`, auf 1 Nachkommastelle (kcal ganzzahlig).
    - `ActivityEntry`: `{ id, createdAt, updatedAt, kind: "activity", date, activityId, name, durationMin,
-     met, kcal, role }`.
+     met, intensity, kcal, role }` (`intensity` = `light` / `normal` / `hard`).
+   - Schritte: `days`-Datensatz `{ id: datum, createdAt, updatedAt, date: datum, steps }` – beim Zusammenführen gewinnt
+     das neuere `updatedAt` für den ganzen Tag. Gibt es im Export schon einen `days`-Eintrag für das Datum, dessen
+     Felder (`dayType`, `skipped`, `exercises`) übernehmen.
    - IDs als UUID v4 und Zeitstempel in ms erzeugen, z. B. `node -e "console.log(crypto.randomUUID(), Date.now())"`.
      Bash nur dafür und für `date` verwenden.
-   - Kopf: `{ "app": "makropilot", "schemaVersion": 1, "exportedAt": "<ISO>", "data": { … } }`.
+   - Kopf: `{ "app": "makropilot", "schemaVersion": 2, "exportedAt": "<ISO>", "data": { … } }`.
    - Abschließend sagen: App → Profil → Daten & KI → Importieren → „Zusammenführen“.
 
 ## Grenzen

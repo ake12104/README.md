@@ -1,4 +1,4 @@
-// BMR, TDEE, Phasen und Tagesziele für Trainings- und Ruhetage (CLAUDE.md §4.2–4.5).
+// BMR, TDEE, Phasen, Wochenplan und Tagesziele für Trainings- und Ruhetage (CLAUDE.md §4.2–4.6).
 import type {
   ActivityLevel,
   AutopilotState,
@@ -9,13 +9,14 @@ import type {
   ISODate,
   LogEntry,
   PhaseId,
+  PlannedSession,
   Profile,
   TrainingPlan,
   WeighIn,
   ActivityEntry,
 } from '../types';
-import { ageOn, weekdayIndex } from './dates';
-import { resolveActivityRoles, sessionKcal } from './activities';
+import { addDays, ageOn, weekdayIndex } from './dates';
+import { plannedSessionKcal, resolveDayActivities } from './activities';
 import { trendWeightOn } from './weight';
 
 export interface PhaseDef {
@@ -69,6 +70,25 @@ export const ACTIVITY_LEVELS: Record<ActivityLevel, { pal: number; label: string
 
 export const ACTIVITY_LEVEL_ORDER: ActivityLevel[] = ['sedentary', 'light', 'moderate', 'active', 'very_active'];
 
+/** Alltags-Basis an Schritten je Aktivitätsstufe – diese Schritte stecken schon im PAL (CLAUDE.md §4.5). */
+export const STEP_BASE_BY_LEVEL: Record<ActivityLevel, number> = {
+  sedentary: 4000, light: 6500, moderate: 10000, active: 13000, very_active: 15000,
+};
+/** Netto-kcal je Schritt und kg Körpergewicht (≈ 0,5 kcal/kg/km bei ~1.300 Schritten/km). */
+export const STEP_KCAL_PER_KG = 0.0004;
+
+export function stepBaseFor(profile: Pick<Profile, 'activityLevel' | 'stepBase'>): number {
+  const own = profile.stepBase;
+  if (own != null && Number.isFinite(own) && own > 0) return Math.round(own);
+  return STEP_BASE_BY_LEVEL[profile.activityLevel] ?? 6500;
+}
+
+/** Netto-kcal der Schritte über der Alltags-Basis. */
+export function stepsKcal(steps: number | null | undefined, base: number, weightKg: number): number {
+  if (!steps || steps <= base) return 0;
+  return (steps - base) * STEP_KCAL_PER_KG * weightKg;
+}
+
 export const MIN_KCAL = { male: 1500, female: 1200 } as const;
 /** Ziel nie unter 65 % der Erhaltung (max. 35 % Defizit). */
 export const MAX_DEFICIT_FACTOR = 0.65;
@@ -82,7 +102,6 @@ export function defaultGoals(phase: PhaseId, today: ISODate, now: number): Goals
       targetRatePctPerWeek: 0,
       proteinPerKg: 2,
       fatPerKg: 1,
-      trainingKcalOverride: null,
       trainingExtraCarbPct: 100,
       extraActivityCreditPct: 100,
       updatedAt: now,
@@ -108,10 +127,30 @@ export function applyPhaseDefaults(goals: Goals, phase: PhaseId, today: ISODate,
   };
 }
 
+/** Standard-Einheit, falls ein Ruhetag zum Trainingstag gemacht wird und der Plan leer ist. */
+export const DEFAULT_SESSION: PlannedSession = { id: 'standard', activityId: 'krafttraining', durationMin: 60, intensity: 'normal', kcal: null };
+
+export const emptyPlanDays = (): PlannedSession[][] => [[], [], [], [], [], [], []];
+
 export function defaultPlan(now: number): TrainingPlan {
-  // Mo, Mi, Fr Training
-  return { weekdays: [true, false, true, false, true, false, false], session: { activityId: 'krafttraining', durationMin: 60 }, updatedAt: now };
+  // Mo, Mi, Fr Krafttraining 60 min
+  const days = emptyPlanDays();
+  for (const wd of [0, 2, 4]) days[wd] = [{ ...DEFAULT_SESSION, id: `plan-${wd}-1` }];
+  return { days, updatedAt: now };
 }
+
+/** Einheiten, wenn ein Ruhetag manuell zum Trainingstag wird: erster Trainingstag des Plans (Mo → So). */
+export function planTemplate(plan: TrainingPlan): PlannedSession[] {
+  return plan.days.find((d) => d.length > 0) ?? [DEFAULT_SESSION];
+}
+
+export function planSessionsOn(plan: TrainingPlan, date: ISODate): PlannedSession[] {
+  return plan.days[weekdayIndex(date)] ?? [];
+}
+
+export const planDayType = (plan: TrainingPlan, date: ISODate): DayType => (planSessionsOn(plan, date).length > 0 ? 'training' : 'rest');
+
+export const trainingDayCount = (plan: TrainingPlan): number => plan.days.filter((d) => d.length > 0).length;
 
 export function defaultAutopilot(now: number): AutopilotState {
   return { enabled: true, adjustKcal: 0, lastCheckDate: null, history: [], updatedAt: now };
@@ -127,10 +166,17 @@ export function calcBmr(profile: Profile, weightKg: number, date: ISODate): numb
   return profile.sex === 'male' ? base + 5 : base - 161;
 }
 
+export const dayRecordOn = (days: DayRecord[], date: ISODate): DayRecord | undefined => days.find((d) => d.date === date && !d.deleted);
+
 export function dayTypeFor(date: ISODate, plan: TrainingPlan, days: DayRecord[]): DayType {
-  const rec = days.find((d) => d.date === date && !d.deleted);
-  if (rec?.dayType) return rec.dayType;
-  return plan.weekdays[weekdayIndex(date)] ? 'training' : 'rest';
+  return dayRecordOn(days, date)?.dayType ?? planDayType(plan, date);
+}
+
+/** Geplante Einheiten eines Tages nach Tagestyp (Ruhetag: keine; umgeschalteter Trainingstag: Vorlage). */
+export function sessionsFor(date: ISODate, dayType: DayType, plan: TrainingPlan): PlannedSession[] {
+  if (dayType === 'rest') return [];
+  const own = planSessionsOn(plan, date);
+  return own.length ? own : planTemplate(plan);
 }
 
 export interface TargetContext {
@@ -174,14 +220,17 @@ export function adjustKcalOn(autopilot: AutopilotState | null | undefined, date:
   return autopilot.adjustKcal;
 }
 
-/** kcal-Grundgerüst beider Tagestypen (ohne Extra-Sport). */
-export function computeKcalBase(ctx: Omit<TargetContext, 'entries' | 'days'>, date: ISODate): KcalBase {
+/**
+ * kcal-Grundgerüst beider Tagestypen (ohne Extra-Sport). Ohne `trainingBonus` gilt die Summe der
+ * geplanten Einheiten des Wochentags (bzw. der Vorlage), ohne Ausfälle und Einträge.
+ */
+export function computeKcalBase(ctx: Omit<TargetContext, 'entries' | 'days'>, date: ISODate, trainingBonus?: number): KcalBase {
   const { profile, goals, plan, autopilot } = ctx;
   const weightKg = calcWeight(ctx, date);
   const bmr = calcBmr(profile, weightKg, date);
   const pal = ACTIVITY_LEVELS[profile.activityLevel]?.pal ?? 1.35;
   const maintenanceRest = bmr * pal;
-  const trainingBonus = goals.trainingKcalOverride ?? sessionKcal(plan.session, weightKg);
+  trainingBonus ??= sessionsFor(date, 'training', plan).reduce((sum, s) => sum + plannedSessionKcal(s, weightKg), 0);
   const factor = 1 + goals.kcalOffsetPct / 100;
   const adjust = adjustKcalOn(autopilot, date);
   // Sicherheitsgrenze: absolute Mindestzufuhr bzw. höchstens 35 % unter der Erhaltung (Ruhetag)
@@ -199,8 +248,12 @@ const clampPct = (v: number) => Math.min(100, Math.max(0, Number.isFinite(v) ? v
 
 export function computeDayTargets(ctx: TargetContext, date: ISODate, forceDayType?: DayType): DayTargets {
   const { goals, plan } = ctx;
-  const base = computeKcalBase(ctx, date);
+  const rec = dayRecordOn(ctx.days, date);
   const dayType = forceDayType ?? dayTypeFor(date, plan, ctx.days);
+  const weightKg = calcWeight(ctx, date);
+  const activities = ctx.entries.filter((e): e is ActivityEntry => e.kind === 'activity' && e.date === date && !e.deleted);
+  const day = resolveDayActivities(activities, sessionsFor(date, dayType, plan), rec?.skipped ?? [], weightKg);
+  const base = computeKcalBase(ctx, date, day.trainingBonus);
   const warnings: string[] = [];
 
   const baseKcal = dayType === 'training' ? base.trainingKcal : base.restKcal;
@@ -218,9 +271,11 @@ export function computeDayTargets(ctx: TargetContext, date: ISODate, forceDayTyp
     fat += (extraTraining * (1 - carbShare)) / 9;
   }
 
-  const activities = ctx.entries.filter((e): e is ActivityEntry => e.kind === 'activity' && e.date === date && !e.deleted);
-  const resolved = resolveActivityRoles(activities, dayType, plan.session);
-  const extraActivityKcal = resolved.reduce((s, r) => s + r.extraKcal, 0) * creditShare;
+  // Extra-Sport und Schritte über der Alltags-Basis kommen obendrauf (Anteil extraActivityCreditPct)
+  const stepBase = stepBaseFor(ctx.profile);
+  const steps = rec?.steps && rec.steps > 0 ? rec.steps : null;
+  const stepKcal = stepsKcal(steps, stepBase, base.weightKg);
+  const extraActivityKcal = (day.activities.reduce((s, r) => s + r.extraKcal, 0) + stepKcal) * creditShare;
   fat += (extraActivityKcal * (1 - carbShare)) / 9;
 
   const kcal = baseKcal + extraActivityKcal;
@@ -239,17 +294,34 @@ export function computeDayTargets(ctx: TargetContext, date: ISODate, forceDayTyp
     bmr: Math.round(base.bmr),
     pal: base.pal,
     maintenance: Math.round(maintenance),
-    trainingBonus: Math.round(base.trainingBonus),
+    trainingBonus: Math.round(dayType === 'training' ? base.trainingBonus : 0),
+    sessions: day.sessions,
     phaseOffsetKcal: Math.round(maintenance * (goals.kcalOffsetPct / 100)),
     autopilotKcal: adjustKcalOn(ctx.autopilot, date),
     floorKcal: Math.round(base.floorKcal),
     floorActive,
     baseKcal: Math.round(baseKcal / 10) * 10,
     extraActivityKcal: Math.round(extraActivityKcal),
+    steps,
+    stepBase,
+    stepsKcal: Math.round(stepKcal),
     kcal: Math.round(kcal / 10) * 10,
     protein: Math.round(protein),
     carbs: Math.round(carbs),
     fat: Math.round(fat),
     warnings,
   };
+}
+
+/**
+ * Zielvorschau für jeden Wochentag (Index 0 = Montag) nach Plan – ohne Einträge, Ausfälle und Umschaltungen.
+ * Gerechnet für die nächsten 7 Tage ab heute, damit die aktuelle Autopilot-Korrektur gilt.
+ */
+export function planWeekTargets(ctx: Omit<TargetContext, 'entries' | 'days'>, today: ISODate): DayTargets[] {
+  const out: DayTargets[] = new Array(7);
+  for (let i = 0; i < 7; i++) {
+    const date = addDays(today, i);
+    out[weekdayIndex(date)] = computeDayTargets({ ...ctx, entries: [], days: [] }, date);
+  }
+  return out;
 }

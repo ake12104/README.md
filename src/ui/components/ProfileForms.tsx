@@ -1,9 +1,8 @@
 // Gemeinsame Formulare für Onboarding und Profil: Körperdaten, Alltagsaktivität, Phase, Trainingsplan.
-import type { ActivityLevel, BmrFormula, ISODate, PhaseId, Sex, TrainingSession } from '../../types';
-import { ACTIVITIES, sessionKcal } from '../../core/activities';
-import { ageOn, isISODate, WEEKDAY_LONG, WEEKDAY_SHORT } from '../../core/dates';
+import type { ActivityLevel, BmrFormula, ISODate, PhaseId, Sex } from '../../types';
+import { ageOn, isISODate } from '../../core/dates';
 import { ACTIVITY_LEVEL_ORDER, ACTIVITY_LEVELS, PHASE_ORDER, PHASES } from '../../core/targets';
-import { fmtFixed, fmtInt, fmtNum, fmtSigned } from '../format';
+import { fmtFixed, fmtNum, fmtSigned } from '../format';
 import { Field, NumberField, Segmented } from './Fields';
 import { Icon } from './Icons';
 
@@ -121,61 +120,6 @@ export function PhasePicker({ value, onChange }: { value: PhaseId; onChange: (v:
           </button>
         );
       })}
-    </div>
-  );
-}
-
-const SESSION_CHOICES = ACTIVITIES.filter((a) => a.category === 'strength' || a.category === 'cardio' || a.category === 'sport');
-
-export interface PlanDraft {
-  weekdays: boolean[];
-  session: TrainingSession;
-}
-
-export function PlanEditor({ value, onChange, weightKg }: { value: PlanDraft; onChange: (v: PlanDraft) => void; weightKg: number }) {
-  const bonus = Math.round(sessionKcal(value.session, weightKg) / 10) * 10;
-  const count = value.weekdays.filter(Boolean).length;
-  return (
-    <div class="stack">
-      <div class="field">
-        <span class="field-label">Trainingstage ({count}× pro Woche)</span>
-        <div class="weekdays" role="group" aria-label="Trainingstage">
-          {WEEKDAY_SHORT.map((d, i) => (
-            <button
-              type="button"
-              key={d}
-              aria-pressed={value.weekdays[i]}
-              aria-label={WEEKDAY_LONG[i]}
-              onClick={() => onChange({ ...value, weekdays: value.weekdays.map((w, j) => (j === i ? !w : w)) })}
-            >
-              {d}
-            </button>
-          ))}
-        </div>
-      </div>
-      <div class="grid-2">
-        <Field label="Haupttraining">
-          <select class="select" value={value.session.activityId} onChange={(e) => onChange({ ...value, session: { ...value.session, activityId: e.currentTarget.value } })}>
-            {SESSION_CHOICES.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <NumberField
-          label="Dauer"
-          value={value.session.durationMin}
-          onChange={(n) => n != null && onChange({ ...value, session: { ...value.session, durationMin: Math.round(n) } })}
-          digits={0}
-          min={10}
-          max={300}
-          suffix="min"
-        />
-      </div>
-      <p class="field-hint">
-        Das Haupttraining verbraucht ≈ {fmtInt(bonus)} kcal netto. Das kommt an Trainingstagen zur Erhaltung dazu – vor allem als Kohlenhydrate, Protein bleibt gleich.
-      </p>
     </div>
   );
 }

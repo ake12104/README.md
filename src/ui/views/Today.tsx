@@ -1,18 +1,21 @@
 // Heute: Datum + Tagestyp, Kalorien-Ring, Makro-Balken, Schnell-Chips, Mahlzeiten, Sport, Universal-Eingabe.
-import { useMemo, useState } from 'preact/hooks';
-import type { ActivityEntry, AutopilotAdjustment, DayTargets, DayType, Food, FoodEntry, Goals, ISODate, MealSlot, TrainingPlan } from '../../types';
-import { getActivity, resolveActivityRoles } from '../../core/activities';
+import { useEffect, useMemo, useState } from 'preact/hooks';
+import type { ActivityEntry, AutopilotAdjustment, DayRecord, DayTargets, DayType, Food, FoodEntry, Goals, ISODate, MealSlot, SessionState, TrainingPlan } from '../../types';
+import { getActivity, INTENSITY_LABELS, resolveDayActivities } from '../../core/activities';
 import { MEAL_LABELS, MEAL_SLOTS } from '../../core/constants';
 import { defaultMealForTime, eatenNutrients } from '../../core/coach';
-import { addDays, isISODate, weekdayIndex } from '../../core/dates';
-import { defaultPortion, hitFromFood, type FoodSearchHit } from '../../core/foods';
+import { addDays, isISODate } from '../../core/dates';
+import { hitFromFood, lastPortions, quickPortion, type FoodSearchHit, type LastPortion } from '../../core/foods';
 import { scaleNutrients, sumNutrients } from '../../core/nutrition';
-import { computeDayTargets } from '../../core/targets';
-import { copyMeal, dismissAutopilotNotice, quickAdd, setDayType, setEntriesDeleted, undoAutopilot } from '../../data/store';
-import { toastUndo } from '../dialogs';
+import { computeDayTargets, dayRecordOn, planDayType } from '../../core/targets';
+import {
+  completePlannedSession, copyMeal, dismissAutopilotNotice, quickAdd, setDayType, setEntriesDeleted, setSessionSkipped, setSteps, undoAutopilot, updateFoodEntry,
+} from '../../data/store';
+import { choose, toastUndo } from '../dialogs';
 import { dayLabel, fmtAmount, fmtDateLong, fmtInt, fmtSigned } from '../format';
 import { navigate, useData, useMinutes, useStore, useTargetContext, useToday } from '../hooks';
-import { Segmented } from '../components/Fields';
+import { NumberInput, Segmented } from '../components/Fields';
+import { dragJustEnded, startDrag } from '../components/drag';
 import { Icon } from '../components/Icons';
 import { LabelScan } from '../components/LabelScan';
 import { MacroLine, MacroMeters } from '../components/MacroBars';
@@ -50,6 +53,7 @@ export function Today({ params }: { params: URLSearchParams }) {
     [data.entries, yesterday],
   );
   const foodsById = useMemo(() => new Map(data.foods.map((f) => [f.id, f])), [data.foods]);
+  const last = useMemo(() => lastPortions(data.entries), [data.entries]);
 
   if (!ctx || !targets) return null;
   const foods = dayEntries.filter((e): e is FoodEntry => e.kind === 'food');
@@ -57,6 +61,11 @@ export function Today({ params }: { params: URLSearchParams }) {
   const eaten = eatenNutrients(foods);
   const defaultMeal = defaultMealForTime(minutes);
   const setDate = (d: ISODate) => (d === today ? navigate('heute') : navigate('heute', { d }));
+  const moveEntry = (e: FoodEntry, meal: MealSlot) => {
+    if (meal === e.meal) return;
+    updateFoodEntry(e.id, { meal });
+    toastUndo(`${e.name} → ${MEAL_LABELS[meal]}`, () => updateFoodEntry(e.id, { meal: e.meal }));
+  };
 
   return (
     <>
@@ -81,7 +90,7 @@ export function Today({ params }: { params: URLSearchParams }) {
                   <strong class="num">{fmtInt(eaten.kcal)}</strong>
                 </div>
                 <div>
-                  <small class="muted">Sport</small>
+                  <small class="muted">Bewegung</small>
                   <strong class="num">{targets.extraActivityKcal > 0 ? `+${fmtInt(targets.extraActivityKcal)}` : '0'}</strong>
                 </div>
               </div>
@@ -96,9 +105,9 @@ export function Today({ params }: { params: URLSearchParams }) {
           </div>
 
           <div class="col">
-            <QuickChips foods={data.foods} onAdd={(f) => {
+            <QuickChips foods={data.foods} last={last} onAdd={(f) => {
               const entry = quickAdd(f.id, date, defaultMeal);
-              if (entry) toastUndo(`${entry.name} → ${MEAL_LABELS[defaultMeal]}`, () => setEntriesDeleted([entry.id], true));
+              if (entry) toastUndo(`${fmtAmount(entry.amount, entry.unit)} ${entry.name} → ${MEAL_LABELS[defaultMeal]}`, () => setEntriesDeleted([entry.id], true));
             }} />
             {MEAL_SLOTS.map((meal) => (
               <MealCard
@@ -110,17 +119,19 @@ export function Today({ params }: { params: URLSearchParams }) {
                 foodsById={foodsById}
                 onAdd={() => setAdd({ meal })}
                 onEdit={setEditEntry}
+                onMove={moveEntry}
               />
             ))}
             <SportCard
               date={date}
               acts={acts}
               targets={targets}
-              plan={ctx.plan}
+              record={dayRecordOn(data.days, date)}
               goals={ctx.goals}
               onAdd={() => setActivity({ entry: null })}
               onEdit={(entry) => setActivity({ entry })}
             />
+            <StepsCard key={date} date={date} targets={targets} />
           </div>
         </div>
       </main>
@@ -136,7 +147,7 @@ export function Today({ params }: { params: URLSearchParams }) {
           <input
             value={text}
             onInput={(e) => setText(e.currentTarget.value)}
-            placeholder="z. B. 2 Eier, 100 g Skyr, 30 min Joggen"
+            placeholder="z. B. 2 Eier, 100 g Skyr, 30 min Joggen, 9000 Schritte"
             aria-label={`Essen oder Sport eintragen (${dayLabel(date, today)})`}
             enterKeyHint="send"
             autocomplete="off"
@@ -198,7 +209,7 @@ function DateBar({ date, today, onChange }: { date: ISODate; today: ISODate; onC
 }
 
 function DayTypeSwitch({ date, dayType, plan }: { date: ISODate; dayType: DayType; plan: TrainingPlan }) {
-  const planType: DayType = plan.weekdays[weekdayIndex(date)] ? 'training' : 'rest';
+  const planType = planDayType(plan, date);
   return (
     <div class="daytype">
       <Segmented
@@ -241,7 +252,7 @@ function AutopilotBanner({ notice }: { notice: AutopilotAdjustment }) {
   );
 }
 
-function QuickChips({ foods, onAdd }: { foods: Food[]; onAdd: (f: Food) => void }) {
+function QuickChips({ foods, last, onAdd }: { foods: Food[]; last: Map<string, LastPortion>; onAdd: (f: Food) => void }) {
   const quick = useMemo(() => {
     const active = foods.filter((f) => !f.deleted);
     const favs = active.filter((f) => f.favorite).sort((a, b) => b.useCount - a.useCount || a.name.localeCompare(b.name, 'de'));
@@ -256,10 +267,18 @@ function QuickChips({ foods, onAdd }: { foods: Food[]; onAdd: (f: Food) => void 
     <section aria-label="Schnell hinzufügen">
       <div class="chips">
         {quick.map((f) => {
-          const portion = defaultPortion(f);
+          const portion = quickPortion(f, last.get(f.id));
           const kcal = scaleNutrients(f.per100, portion.grams).kcal;
+          const amount = fmtAmount(portion.amount, portion.unit);
           return (
-            <button type="button" class="chip" key={f.id} onClick={() => onAdd(f)} title={`${fmtAmount(portion.amount, portion.unit)} hinzufügen`}>
+            <button
+              type="button"
+              class="chip"
+              key={f.id}
+              onClick={() => onAdd(f)}
+              title={portion.fromLast ? `Wie zuletzt: ${amount} hinzufügen` : `${amount} hinzufügen`}
+              aria-label={`${f.name}, ${amount}, ${fmtInt(kcal)} kcal hinzufügen`}
+            >
               {f.recipe ? <Icon.book /> : f.favorite ? <Icon.starFilled /> : <Icon.repeat />}
               {f.name}
               <span class="kcal">{fmtInt(kcal)} kcal</span>
@@ -271,7 +290,7 @@ function QuickChips({ foods, onAdd }: { foods: Food[]; onAdd: (f: Food) => void 
   );
 }
 
-function MealCard({ meal, date, entries, yesterday, foodsById, onAdd, onEdit }: {
+function MealCard({ meal, date, entries, yesterday, foodsById, onAdd, onEdit, onMove }: {
   meal: MealSlot;
   date: ISODate;
   entries: FoodEntry[];
@@ -279,13 +298,19 @@ function MealCard({ meal, date, entries, yesterday, foodsById, onAdd, onEdit }: 
   foodsById: Map<string, Food>;
   onAdd: () => void;
   onEdit: (e: FoodEntry) => void;
+  onMove: (e: FoodEntry, meal: MealSlot) => void;
 }) {
   const sum = sumNutrients(entries.map((e) => e.nutrients));
   const yKcal = yesterday.reduce((s, e) => s + e.nutrients.kcal, 0);
   const label = MEAL_LABELS[meal];
   const id = `meal-${meal}`;
+  const moveMenu = async (e: FoodEntry) => {
+    if (dragJustEnded()) return;
+    const target = await choose(`„${e.name}“ verschieben`, 'In welche Mahlzeit? Tipp: Am Griff kannst du Einträge auch direkt ziehen.', MEAL_SLOTS.filter((m) => m !== e.meal).map((m) => ({ label: MEAL_LABELS[m], value: m })));
+    if (target) onMove(e, target);
+  };
   return (
-    <section class="card meal-card" aria-labelledby={id}>
+    <section class="card meal-card" aria-labelledby={id} data-drop={meal}>
       <div class="card-head">
         <div class="grow">
           <h2 id={id}>{label}</h2>
@@ -306,7 +331,7 @@ function MealCard({ meal, date, entries, yesterday, foodsById, onAdd, onEdit }: 
             const base = foodsById.get(e.foodId)?.baseUnit ?? 'g';
             const isBase = e.unit === base;
             return (
-              <li key={e.id}>
+              <li key={e.id} class="entry-row">
                 <button type="button" class="list-item" onClick={() => onEdit(e)}>
                   <span class="grow">
                     <span class="title">{e.name}</span>
@@ -316,6 +341,16 @@ function MealCard({ meal, date, entries, yesterday, foodsById, onAdd, onEdit }: 
                     </span>
                   </span>
                   <span class="end num">{fmtInt(e.nutrients.kcal)}</span>
+                </button>
+                <button
+                  type="button"
+                  class="drag-handle"
+                  aria-label={`${e.name} in andere Mahlzeit verschieben`}
+                  title="Ziehen zum Verschieben"
+                  onPointerDown={(ev) => startDrag(ev, { source: ev.currentTarget.parentElement as HTMLElement, origin: meal, onDrop: (to) => onMove(e, to as MealSlot) })}
+                  onClick={() => moveMenu(e)}
+                >
+                  <Icon.grip />
                 </button>
               </li>
             );
@@ -342,44 +377,57 @@ function MealCard({ meal, date, entries, yesterday, foodsById, onAdd, onEdit }: 
   );
 }
 
-function SportCard({ date, acts, targets, plan, goals, onAdd, onEdit }: {
+function SportCard({ date, acts, targets, record, goals, onAdd, onEdit }: {
   date: ISODate;
   acts: ActivityEntry[];
   targets: DayTargets;
-  plan: TrainingPlan;
+  record: DayRecord | undefined;
   goals: Goals;
   onAdd: () => void;
   onEdit: (e: ActivityEntry) => void;
 }) {
-  const resolved = resolveActivityRoles(acts, targets.dayType, plan.session);
+  const day = resolveDayActivities(acts, targets.sessions.map((s) => s.session), record?.skipped ?? [], targets.weightKg);
   const credit = goals.extraActivityCreditPct / 100;
+  const linked = new Set(targets.sessions.map((s) => s.entry?.id).filter(Boolean));
+  const others = day.activities.filter((r) => !linked.has(r.entry.id));
   const strengthOnRest = targets.dayType === 'rest' && acts.some((a) => getActivity(a.activityId)?.category === 'strength');
-  const sessionName = getActivity(plan.session.activityId)?.name ?? 'Training';
+  const sportKcal = targets.extraActivityKcal - Math.round(targets.stepsKcal * credit);
   return (
     <section class="card meal-card" aria-labelledby="sport-h">
       <div class="card-head">
         <div class="grow">
           <h2 id="sport-h">Sport</h2>
-          {targets.extraActivityKcal > 0 && (
+          {targets.dayType === 'training' ? (
             <div class="meal-sum">
-              <strong>+{fmtInt(targets.extraActivityKcal)} kcal</strong>
-              <span>aufs Tagesziel</span>
+              <strong>{fmtInt(targets.trainingBonus)} kcal</strong>
+              <span>Training im Ziel</span>
+              {sportKcal > 0 && <span>· +{fmtInt(sportKcal)} Extra</span>}
             </div>
+          ) : (
+            sportKcal > 0 && (
+              <div class="meal-sum">
+                <strong>+{fmtInt(sportKcal)} kcal</strong>
+                <span>aufs Tagesziel</span>
+              </div>
+            )
           )}
         </div>
         <button type="button" class="icon-btn soft" aria-label="Sport eintragen" onClick={onAdd}>
           <Icon.plus />
         </button>
       </div>
-      {resolved.length > 0 ? (
+      {(targets.sessions.length > 0 || others.length > 0) && (
         <ul class="list meal-entries">
-          {resolved.map((r) => (
+          {targets.sessions.map((s) => (
+            <SessionRow key={s.session.id} date={date} state={s} onEdit={onEdit} />
+          ))}
+          {others.map((r) => (
             <li key={r.entry.id}>
               <button type="button" class="list-item" onClick={() => onEdit(r.entry)}>
                 <span class="grow">
                   <span class="title">{r.entry.name}</span>
                   <span class="sub">
-                    {fmtInt(r.entry.durationMin)} min · {fmtInt(r.entry.kcal)} kcal netto
+                    {fmtInt(r.entry.durationMin)} min{r.entry.intensity && r.entry.intensity !== 'normal' ? ` · ${INTENSITY_LABELS[r.entry.intensity].toLowerCase()}` : ''} · {fmtInt(r.entry.kcal)} kcal netto
                   </span>
                 </span>
                 <span class="end">
@@ -398,11 +446,17 @@ function SportCard({ date, acts, targets, plan, goals, onAdd, onEdit }: {
             </li>
           ))}
         </ul>
-      ) : (
+      )}
+      {targets.sessions.length === 0 && others.length === 0 && (
         <p class="meal-empty muted">
           {targets.dayType === 'training'
-            ? `Das Haupttraining (${sessionName}) ist im Ziel schon eingerechnet. Extra-Sport wie Joggen hier oder im Eingabefeld eintragen.`
+            ? 'Trainingstag ohne geplante Einheit. Training hier oder im Eingabefeld eintragen.'
             : 'Ruhetag. Extra-Sport (z. B. Joggen, Radfahren) kommt obendrauf.'}
+        </p>
+      )}
+      {targets.sessions.some((s) => s.status === 'planned') && (
+        <p class="field-hint" style={{ marginTop: '10px' }}>
+          Geplante Einheiten sind im Ziel schon eingerechnet. Was du einträgst, ersetzt die Planung (zählt nicht doppelt). Extra-Sport wie Joggen kommt obendrauf.
         </p>
       )}
       {strengthOnRest && (
@@ -416,6 +470,131 @@ function SportCard({ date, acts, targets, plan, goals, onAdd, onEdit }: {
           </div>
         </div>
       )}
+    </section>
+  );
+}
+
+function SessionRow({ date, state, onEdit }: { date: ISODate; state: SessionState; onEdit: (e: ActivityEntry) => void }) {
+  const { session, status, entry } = state;
+  const name = getActivity(session.activityId)?.name ?? 'Training';
+  if (status === 'done' && entry) {
+    return (
+      <li>
+        <button type="button" class="list-item" onClick={() => onEdit(entry)}>
+          <span class="grow">
+            <span class="title">{entry.name}</span>
+            <span class="sub">
+              {fmtInt(entry.durationMin)} min · {fmtInt(entry.kcal)} kcal netto{entry.kcalManual ? ' (Uhr)' : ''}
+            </span>
+          </span>
+          <span class="end">
+            <span class="badge strong">
+              <Icon.check />
+              Erledigt
+            </span>
+          </span>
+        </button>
+      </li>
+    );
+  }
+  const plannedLine = `${session.durationMin} min${session.intensity !== 'normal' ? ` · ${INTENSITY_LABELS[session.intensity].toLowerCase()}` : ''} · ≈ ${fmtInt(Math.round(state.plannedKcal / 10) * 10)} kcal${session.kcal != null ? ' (Uhr)' : ''}`;
+  if (status === 'skipped') {
+    return (
+      <li class="session-row skipped">
+        <span class="grow">
+          <span class="title">{name}</span>
+          <span class="sub">Fällt heute aus · zählt nicht ins Ziel</span>
+        </span>
+        <button type="button" class="btn small ghost" onClick={() => setSessionSkipped(date, session.id, false)}>
+          <Icon.undo /> Doch machen
+        </button>
+      </li>
+    );
+  }
+  return (
+    <li class="session-row">
+      <span class="grow">
+        <span class="title">
+          <Icon.dumbbell size={16} /> {name}
+        </span>
+        <span class="sub">Geplant · {plannedLine}</span>
+      </span>
+      <span class="session-actions">
+        <button
+          type="button"
+          class="btn small"
+          onClick={() => {
+            const e = completePlannedSession(date, session);
+            if (e) toastUndo(`${e.name} erledigt · ${fmtInt(e.kcal)} kcal`, () => setEntriesDeleted([e.id], true));
+          }}
+        >
+          <Icon.check /> Erledigt
+        </button>
+        <button
+          type="button"
+          class="btn small ghost"
+          onClick={() => {
+            setSessionSkipped(date, session.id, true);
+            toastUndo(`${name} fällt aus`, () => setSessionSkipped(date, session.id, false));
+          }}
+        >
+          Fällt aus
+        </button>
+      </span>
+    </li>
+  );
+}
+
+function StepsCard({ date, targets }: { date: ISODate; targets: DayTargets }) {
+  const [value, setValue] = useState<number | null>(targets.steps);
+  // Von außen geändert (z. B. „9500 Schritte“ im Eingabefeld) → Feld nachziehen
+  useEffect(() => setValue(targets.steps), [targets.steps]);
+  const dirty = (value ?? null) !== (targets.steps ?? null);
+  const save = () => {
+    if (!dirty) return;
+    const before = targets.steps;
+    setSteps(date, value);
+    toastUndo(value ? `${fmtInt(value)} Schritte gespeichert` : 'Schritte entfernt', () => setSteps(date, before));
+  };
+  const over = targets.steps != null ? targets.steps - targets.stepBase : null;
+  return (
+    <section class="card meal-card" aria-labelledby="steps-h">
+      <div class="card-head">
+        <div class="grow">
+          <h2 id="steps-h">Schritte</h2>
+          <div class="meal-sum">
+            {targets.steps != null ? (
+              <>
+                <strong>{fmtInt(targets.steps)}</strong>
+                <span>
+                  {over != null && over > 0 ? `+${fmtInt(over)} über der Basis · +${fmtInt(targets.stepsKcal)} kcal` : `Basis ${fmtInt(targets.stepBase)} nicht überschritten`}
+                </span>
+              </>
+            ) : (
+              <span>Basis {fmtInt(targets.stepBase)} steckt schon im Alltag</span>
+            )}
+          </div>
+        </div>
+        <Icon.steps class="muted" />
+      </div>
+      <form
+        class="row"
+        style={{ marginTop: '10px' }}
+        onSubmit={(e) => {
+          e.preventDefault();
+          save();
+        }}
+      >
+        <div class="grow">
+          <NumberInput value={value} onChange={(n) => setValue(n == null ? null : Math.round(n))} digits={0} min={0} max={199999} suffix="Schritte" label="Schritte heute" placeholder="z. B. 9.500" onEnter={save} />
+        </div>
+        <button type="submit" class="btn" disabled={!dirty}>
+          <Icon.check /> Speichern
+        </button>
+      </form>
+      <p class="field-hint" style={{ marginTop: '8px' }}>
+        Schritte über der Basis geben Extra-kcal. Spaziergänge deshalb nicht zusätzlich als Sport eintragen.
+      </p>
     </section>
   );
 }

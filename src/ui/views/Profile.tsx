@@ -1,8 +1,8 @@
 // Profil & Ziele: Körperdaten, Alltag, Phase, Feinjustierung, Trainingsplan, Daten & KI (Export/Import, API-Key).
 import { useEffect, useMemo, useState } from 'preact/hooks';
-import type { Goals, PhaseId } from '../../types';
+import type { DayTargets, Goals, PhaseId } from '../../types';
 import { AI_MODELS } from '../../core/constants';
-import { computeDayTargets, PHASES } from '../../core/targets';
+import { computeDayTargets, PHASES, planWeekTargets, STEP_BASE_BY_LEVEL } from '../../core/targets';
 import type { ImportSummary } from '../../core/sync';
 import { canShareFiles, downloadExport, readExportFile, shareExport } from '../../data/backup';
 import { getApiKey, maskApiKey } from '../../data/secrets';
@@ -14,7 +14,8 @@ import { fmtDateMedium, fmtInt } from '../format';
 import { useData, useStore, useTargetContext, useToday } from '../hooks';
 import { Field, NumberField } from '../components/Fields';
 import { Icon } from '../components/Icons';
-import { ActivityLevelPicker, BodyFields, bodyErrors, PhasePicker, PlanEditor, type BodyDraft } from '../components/ProfileForms';
+import { ActivityLevelPicker, BodyFields, bodyErrors, PhasePicker, type BodyDraft } from '../components/ProfileForms';
+import { PlanEditor, PlanWeekPreview } from '../components/PlanEditor';
 
 export function Profile({ params }: { params: URLSearchParams }) {
   const ctx = useTargetContext();
@@ -41,16 +42,25 @@ export function Profile({ params }: { params: URLSearchParams }) {
   );
 }
 
+/** Durchschnitt mehrerer Tagesziele (Trainingstage mit unterschiedlichen Einheiten). */
+function averageTargets(list: DayTargets[]): Pick<DayTargets, 'baseKcal' | 'protein' | 'carbs' | 'fat'> {
+  const avg = (f: (t: DayTargets) => number) => list.reduce((s, t) => s + f(t), 0) / list.length;
+  return { baseKcal: Math.round(avg((t) => t.baseKcal) / 10) * 10, protein: Math.round(avg((t) => t.protein)), carbs: Math.round(avg((t) => t.carbs)), fat: Math.round(avg((t) => t.fat)) };
+}
+
 function TargetPreview() {
   const ctx = useTargetContext()!;
   const today = useToday();
   const rest = useMemo(() => computeDayTargets(ctx, today, 'rest'), [ctx, today]);
-  const training = useMemo(() => computeDayTargets(ctx, today, 'training'), [ctx, today]);
+  const week = useMemo(() => planWeekTargets(ctx, today), [ctx, today]);
+  const trainingDays = week.filter((t) => t.dayType === 'training');
+  const varies = new Set(trainingDays.map((t) => t.baseKcal)).size > 1;
+  const training = trainingDays.length ? averageTargets(trainingDays) : computeDayTargets(ctx, today, 'training');
   return (
     <div class="grid-2">
       {[
         { t: rest, label: 'Ruhetag', icon: <Icon.moon /> },
-        { t: training, label: 'Trainingstag', icon: <Icon.dumbbell /> },
+        { t: training, label: varies ? 'Trainingstag (Ø)' : 'Trainingstag', icon: <Icon.dumbbell /> },
       ].map(({ t, label, icon }) => (
         <div class="tile" key={label}>
           <div class="label row" style={{ gap: '6px' }}>
@@ -112,6 +122,17 @@ function BodyCard() {
         )}
         <div class="section-title">Alltagsaktivität</div>
         <ActivityLevelPicker value={profile.activityLevel} onChange={(activityLevel) => updateProfile({ activityLevel })} />
+        <NumberField
+          label="Schritte im Alltag (Basis)"
+          value={profile.stepBase ?? null}
+          onChange={(v) => (v == null || v >= 1000) && updateProfile({ stepBase: v == null ? null : Math.round(v) })}
+          digits={0}
+          min={1000}
+          max={40000}
+          suffix="Schritte"
+          placeholder={`${fmtInt(STEP_BASE_BY_LEVEL[profile.activityLevel])} laut Alltag`}
+          hint="So viele Schritte stecken schon in deiner Alltagsaktivität. Trägst du auf „Heute“ mehr Schritte ein, gibt es dafür Extra-kcal."
+        />
       </div>
     </section>
   );
@@ -165,17 +186,6 @@ function PhaseCard() {
             <div class="section-title">Trainingstage & Extra-Sport</div>
             <div class="grid-2">
               <NumberField
-                label="Trainings-Bonus"
-                value={goals.trainingKcalOverride}
-                onChange={(v) => set({ trainingKcalOverride: v == null ? null : Math.round(v) })}
-                digits={0}
-                min={0}
-                max={2000}
-                suffix="kcal"
-                placeholder="automatisch"
-                hint="leer = aus dem Haupttraining berechnet"
-              />
-              <NumberField
                 label="Mehr-kcal als KH"
                 value={goals.trainingExtraCarbPct}
                 onChange={(v) => v != null && set({ trainingExtraCarbPct: Math.round(v) })}
@@ -186,7 +196,7 @@ function PhaseCard() {
                 hint="Rest geht in Fett"
               />
               <NumberField
-                label="Extra-Sport anrechnen"
+                label="Extra-Sport & Schritte anrechnen"
                 value={goals.extraActivityCreditPct}
                 onChange={(v) => v != null && set({ extraActivityCreditPct: Math.round(v) })}
                 digits={0}
@@ -214,16 +224,20 @@ function PhaseCard() {
 }
 
 function PlanCard() {
-  const { plan, profile } = useData();
-  if (!plan || !profile) return null;
+  const ctx = useTargetContext();
+  const today = useToday();
+  const week = useMemo(() => (ctx ? planWeekTargets(ctx, today) : []), [ctx, today]);
+  if (!ctx) return null;
   return (
     <section class="card" aria-labelledby="p-plan">
       <div class="card-head">
         <h2 id="p-plan">Trainingsplan</h2>
       </div>
-      <PlanEditor value={plan} onChange={(v) => updatePlan({ weekdays: v.weekdays, session: v.session })} weightKg={profile.weightKg} />
+      <PlanEditor value={ctx.plan.days} onChange={(days) => updatePlan({ days })} weightKg={week[0]?.weightKg ?? ctx.profile.weightKg} />
+      <div class="section-title">Ziele je Wochentag</div>
+      <PlanWeekPreview targets={week} />
       <p class="field-hint" style={{ marginTop: '10px' }}>
-        Einzelne Tage schaltest du direkt auf „Heute“ um.
+        Einzelne Tage schaltest du auf „Heute“ um. Dort hakst du Einheiten ab oder lässt sie ausfallen.
       </p>
     </section>
   );

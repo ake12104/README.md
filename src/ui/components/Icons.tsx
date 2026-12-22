@@ -103,6 +103,39 @@ export const Icon = {
   ),
   send: make(<path d="M12 19V5M6 11l6-6 6 6" />),
   dumbbell: make(<path d="M6.5 7v10M17.5 7v10M3.5 9.5v5M20.5 9.5v5M6.5 12h11" />),
+  play: make(<path d="M8 5.5v13l10.5-6.5z" />, true),
+  pause: make(<path d="M8.5 5.5v13M15.5 5.5v13" />),
+  video: make(
+    <>
+      <rect x="2.5" y="5.5" width="19" height="13" rx="3.5" />
+      <path d="M10.2 9.3v5.4l4.6-2.7z" fill="currentColor" />
+    </>,
+  ),
+  steps: make(
+    <>
+      <path d="M8.2 3.5c1.8 0 2.8 1.9 2.8 4.3 0 1.9-.7 3.2-.7 4.7H6.1c0-1.5-.7-2.8-.7-4.7 0-2.4 1-4.3 2.8-4.3z" />
+      <path d="M6.2 15h4.1v1.4a2 2 0 0 1-4.1 0z" />
+      <path d="M15.8 7.5c1.8 0 2.8 1.9 2.8 4.3 0 1.9-.7 3.2-.7 4.7h-4.2c0-1.5-.7-2.8-.7-4.7 0-2.4 1-4.3 2.8-4.3z" />
+      <path d="M13.8 19h4.1v.4a2 2 0 0 1-4.1 0z" />
+    </>,
+  ),
+  watch: make(
+    <>
+      <rect x="6.5" y="6.5" width="11" height="11" rx="3" />
+      <path d="M9 6.5 9.6 3h4.8l.6 3.5M9 17.5l.6 3.5h4.8l.6-3.5M12 9.5V12l1.6 1.2" />
+    </>,
+  ),
+  grip: make(
+    <g fill="currentColor" stroke="none">
+      <circle cx="9" cy="6" r="1.4" />
+      <circle cx="15" cy="6" r="1.4" />
+      <circle cx="9" cy="12" r="1.4" />
+      <circle cx="15" cy="12" r="1.4" />
+      <circle cx="9" cy="18" r="1.4" />
+      <circle cx="15" cy="18" r="1.4" />
+    </g>,
+  ),
+  skip: make(<path d="M6 6l12 12M18 6 6 18" />),
   moon: make(<path d="M19.5 14.5A7.8 7.8 0 0 1 9.5 4.5a7.8 7.8 0 1 0 10 10z" />),
   flame: make(<path d="M12 21c-3.8 0-6.8-2.8-6.8-6.5 0-3 2-5.2 3.4-6.9.3 1.9 1.3 3.1 2.5 3.4.1-3.6 1.6-6.4 4-8-.3 2.9 1.4 4.7 2.8 6.4 1.2 1.6 1.9 3.3 1.9 5.1 0 3.7-3 6.5-7 6.5z" />),
   info: make(

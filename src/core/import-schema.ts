@@ -56,12 +56,22 @@ const activityEntry = z.object({
   name: z.string(),
   durationMin: z.number().min(0),
   met: z.number().optional(),
+  intensity: z.enum(['light', 'normal', 'hard']).optional(),
   kcal: z.number().min(0),
+  kcalManual: z.boolean().optional(),
   role: z.enum(['auto', 'main', 'extra']).default('auto'),
+  planSessionId: z.string().optional(),
 });
 
 const weighIn = z.object({ ...meta, date: isoDate, weightKg: z.number().positive().max(500), note: z.string().optional() });
-const day = z.object({ ...meta, date: isoDate, dayType: z.enum(['training', 'rest']).optional() });
+const day = z.object({
+  ...meta,
+  date: isoDate,
+  dayType: z.enum(['training', 'rest']).optional(),
+  skipped: z.array(z.string()).optional(),
+  steps: z.number().int().min(0).max(200000).optional(),
+  exercises: z.array(z.string()).optional(),
+});
 
 const profile = z.object({
   sex: z.enum(['male', 'female']),
@@ -71,6 +81,7 @@ const profile = z.object({
   activityLevel: z.enum(['sedentary', 'light', 'moderate', 'active', 'very_active']),
   bodyFatPct: z.number().nullable().default(null),
   bmrFormula: z.enum(['mifflin', 'katch']).default('mifflin'),
+  stepBase: z.number().int().min(0).max(60000).nullable().optional(),
   updatedAt: z.number(),
 });
 
@@ -81,17 +92,30 @@ const goals = z.object({
   targetRatePctPerWeek: z.number(),
   proteinPerKg: z.number(),
   fatPerKg: z.number(),
-  trainingKcalOverride: z.number().nullable().default(null),
+  /** Nur Schema 1 – wird beim Import in die Einheiten des Plans übernommen und entfernt. */
+  trainingKcalOverride: z.number().nullable().optional(),
   trainingExtraCarbPct: z.number().default(100),
   extraActivityCreditPct: z.number().default(100),
   updatedAt: z.number(),
 });
 
-const plan = z.object({
-  weekdays: z.array(z.boolean()).length(7),
-  session: z.object({ activityId: z.string(), durationMin: z.number().min(0) }),
-  updatedAt: z.number(),
+const plannedSession = z.object({
+  id: z.string().min(1),
+  activityId: z.string().min(1),
+  durationMin: z.number().min(0).max(1440),
+  intensity: z.enum(['light', 'normal', 'hard']).default('normal'),
+  kcal: z.number().min(0).nullable().default(null),
 });
+
+const plan = z.union([
+  z.object({ days: z.array(z.array(plannedSession)).length(7), updatedAt: z.number() }),
+  // Schema 1: ein Haupttraining für alle Trainingstage (migrateExport wandelt um)
+  z.object({
+    weekdays: z.array(z.boolean()).length(7),
+    session: z.object({ activityId: z.string(), durationMin: z.number().min(0) }),
+    updatedAt: z.number(),
+  }),
+]);
 
 const autopilot = z.object({
   enabled: z.boolean(),
@@ -106,7 +130,13 @@ const autopilot = z.object({
   updatedAt: z.number(),
 });
 
-const settings = z.object({ onboardingDone: z.boolean(), aiModel: z.string(), updatedAt: z.number() });
+const settings = z.object({
+  onboardingDone: z.boolean(),
+  aiModel: z.string(),
+  trainingEquipment: z.enum(['gym', 'home', 'body']).optional(),
+  coachPrefs: z.string().max(500).optional(),
+  updatedAt: z.number(),
+});
 
 export const exportFileSchema = z.object({
   app: z.literal(APP_ID),

@@ -33,15 +33,14 @@ export interface AiOptions {
 
 export interface ParseAiContext extends AiOptions {
   foods: Food[];
-  weightKg: number;
   dayType: DayType;
-  mainSessionName: string;
+  /** Geplante Einheiten des Tages (Namen), z. B. „Kraft Push, Joggen“ – leer am Ruhetag. */
+  plannedSessions: string[];
 }
 
 export function parseFreeTextAi(text: string, ctx: ParseAiContext): Promise<FreeTextParse> {
   const content = [
-    `Körpergewicht: ${r1(ctx.weightKg).toLocaleString('de-DE')} kg`,
-    `Tagestyp: ${ctx.dayType === 'training' ? 'Trainingstag' : 'Ruhetag'} (Haupttraining laut Plan: ${ctx.mainSessionName})`,
+    `Tagestyp: ${ctx.dayType === 'training' ? 'Trainingstag' : 'Ruhetag'} (geplant: ${ctx.plannedSessions.length ? ctx.plannedSessions.join(', ') : 'keine Einheit'})`,
     '',
     'Meine Lebensmittel:',
     foodIndex(ctx.foods, 400),
@@ -101,6 +100,8 @@ export interface CoachAiInput extends AiOptions {
   timeLabel: string;
   dayType: DayType;
   foods: Food[];
+  /** Vorlieben und No-Gos des Nutzers (Freitext aus dem Coach, max. 500 Zeichen). */
+  prefs?: string;
 }
 
 export function suggestMealsAi(input: CoachAiInput): Promise<MealSuggestionsAi> {
@@ -108,6 +109,7 @@ export function suggestMealsAi(input: CoachAiInput): Promise<MealSuggestionsAi> 
   const content = [
     `Mahlzeit: ${input.mealLabel} (jetzt ${input.timeLabel} Uhr, ${input.dayType === 'training' ? 'Trainingstag' : 'Ruhetag'})`,
     `Offene Lücke: ${Math.round(g.kcal)} kcal, Protein ${Math.round(g.protein)} g, Kohlenhydrate ${Math.round(g.carbs)} g, Fett ${Math.round(g.fat)} g`,
+    ...(input.prefs?.trim() ? [`Vorlieben und No-Gos: ${input.prefs.trim().slice(0, 500)}`] : []),
     '',
     'Meine Lebensmittel:',
     foodIndex(input.foods, 250),

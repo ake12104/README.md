@@ -1,8 +1,9 @@
 // Lokaler Freitext-Parser: „100g Mozzarella, 2 Eier und 45 min Joggen“ → Einträge (CLAUDE.md §5).
-import type { BaseUnit, CatalogFood, DayType, Food, MealSlot, Nutrients, Serving, TrainingPlan } from '../types';
-import { ACTIVITIES, durationFromDistance, getActivity, matchesMainSession, netActivityKcal, type ActivityDef } from './activities';
+import type { BaseUnit, CatalogFood, Food, Intensity, MealSlot, Nutrients, PlannedSession, Serving } from '../types';
+import { ACTIVITIES, DEFAULT_MET, INTENSITY_FACTOR, durationFromDistance, getActivity, metFor, netActivityKcal, sameTrainingKind, type ActivityDef } from './activities';
 import { buildFoodCandidates, matchCandidates, MATCH_THRESHOLD, MATCH_UNCERTAIN, normalizeText, type MatchCandidate, type MatchResult } from './matching';
 import { findServing, normalizeUnitLabel, scaleNutrients } from './nutrition';
+import { quickPortion, type LastPortion } from './foods';
 
 /** Minimal nötige Lebensmitteldaten (eigene oder Katalog). */
 export interface FoodLike {
@@ -23,6 +24,8 @@ export interface ParsedFood {
   grams: number;
   unitEstimated: boolean;
   amountGiven: boolean;
+  /** Ohne Mengenangabe: Menge wie beim letzten Eintrag übernommen. */
+  amountFromLast: boolean;
   match: MatchResult | null;
   confidence: 'high' | 'medium' | 'none';
   alternatives: MatchResult[];
@@ -39,12 +42,22 @@ export interface ParsedActivity {
   durationMin: number;
   durationEstimated: boolean;
   met: number;
+  intensity: Intensity;
   kcal: number;
+  /** kcal aus dem Uhr-Wert der geplanten Einheit übernommen. */
+  kcalManual: boolean;
   likelyMain: boolean;
   known: boolean;
 }
 
-export type ParsedItem = ParsedFood | ParsedActivity;
+/** „9500 Schritte“ – ersetzt die Schrittzahl des Tages. */
+export interface ParsedSteps {
+  kind: 'steps';
+  raw: string;
+  steps: number;
+}
+
+export type ParsedItem = ParsedFood | ParsedActivity | ParsedSteps;
 
 export interface ParseResult {
   items: ParsedItem[];
@@ -55,8 +68,10 @@ export interface ParseContext {
   foods: Food[];
   catalog: CatalogFood[];
   weightKg: number;
-  dayType: DayType;
-  plan: TrainingPlan;
+  /** Geplante Einheiten des Tages (Ruhetag: leer) – für „Training“ ohne Zusatz und Standarddauern. */
+  sessions: PlannedSession[];
+  /** Zuletzt eingetragene Mengen je eigenem Lebensmittel – gilt, wenn keine Menge angegeben ist. */
+  lastPortions?: Map<string, LastPortion>;
 }
 
 // ---------- Zahlen & Einheiten ----------
@@ -92,6 +107,23 @@ const DURATION = new RegExp(String.raw`(?:^|\s)(${QTY}|\d+:\d{2})\s*(stunden|stu
 const DISTANCE = new RegExp(String.raw`(?:^|\s)(${NUM})\s*(km|kilometer)(?=\s|$)`);
 
 const MAIN_TRAINING_WORDS = ['training', 'trainiert', 'workout', 'sport', 'einheit', 'haupttraining'];
+
+const LIGHT_WORDS = String.raw`\b(?:locker|lockere|lockerer|lockeres|lockeren|leicht|leichte|leichter|leichtes|leichten|gemuetlich|gemuetliche|gemuetlicher|gemuetliches|ruhig|ruhige|ruhiger|ruhiges|entspannt|entspannte|entspanntes)\b`;
+const HARD_WORDS = String.raw`\b(?:hart|harte|harter|hartes|harten|intensiv|intensive|intensiver|intensives|schnell|schnelle|schneller|schnelles|zuegig|zuegige|zuegiger|zuegiges|schwer|schwere|schwerer|schweres)\b`;
+
+/** „9500 Schritte“, „9.500 Schritte“, „9,5k Schritte“, „Schritte 12000“ (Segment ist schon normalisiert). */
+const STEPS_NUM = String.raw`(\d{1,3}(?:[.\s]\d{3})+|\d+(?:\.\d+)?\s*k?)`;
+const RE_STEPS = new RegExp(String.raw`^(?:${STEPS_NUM}\s*(?:schritte|schritt|steps)|(?:schritte|steps)\s*${STEPS_NUM})(?:\s+(?:gegangen|gelaufen|gesammelt|insgesamt|gesamt|total))*$`);
+
+export function parseSteps(segment: string): number | null {
+  const m = segment.trim().match(RE_STEPS);
+  if (!m) return null;
+  let raw = (m[1] ?? m[2] ?? '').replace(/\s/g, '');
+  const thousands = raw.endsWith('k');
+  if (thousands) raw = raw.slice(0, -1);
+  const value = !thousands && /^\d{1,3}(\.\d{3})+$/.test(raw) ? Number(raw.replace(/\./g, '')) : Number(raw) * (thousands ? 1000 : 1);
+  return Number.isFinite(value) && value > 0 && value < 200000 ? Math.round(value) : null;
+}
 
 /** Generische Portionsgrößen, wenn das Lebensmittel die Einheit nicht kennt (Gramm/ml). */
 const GENERIC_UNITS: Record<string, number> = {
@@ -210,7 +242,7 @@ function displayUnit(normalized: string): string {
   return DISPLAY_UNITS[normalized] ?? normalized;
 }
 
-function parseFoodSegment(segment: string, candidates: MatchCandidate[], lookup: (m: MatchResult) => FoodLike | null): ParsedFood {
+function parseFoodSegment(segment: string, candidates: MatchCandidate[], lookup: (m: MatchResult) => FoodLike | null, last?: Map<string, LastPortion>): ParsedFood {
   let qty: number | null = null;
   let unit: string | null = null;
   let name = segment;
@@ -242,8 +274,14 @@ function parseFoodSegment(segment: string, candidates: MatchCandidate[], lookup:
   const top = matches[0];
   const match = top && top.score >= MATCH_UNCERTAIN ? top : null;
   const food = match ? lookup(match) : null;
-  const res = resolveAmount(food, qty, unit);
+  let res = resolveAmount(food, qty, unit);
   const confidence: ParsedFood['confidence'] = !match ? 'none' : match.score >= MATCH_THRESHOLD ? 'high' : 'medium';
+  // Keine Menge genannt + sicherer Treffer in „Meine Lebensmittel“ → Menge wie zuletzt
+  const previous = qty == null && unit == null && food && match?.source === 'mine' && confidence === 'high' ? last?.get(match.id) : undefined;
+  if (previous && food) {
+    const p = quickPortion(food, previous);
+    res = { amount: p.amount, unit: p.unit, grams: p.grams, estimated: false };
+  }
   return {
     kind: 'food',
     raw: segment,
@@ -253,6 +291,7 @@ function parseFoodSegment(segment: string, candidates: MatchCandidate[], lookup:
     grams: res.grams,
     unitEstimated: res.estimated,
     amountGiven: qty != null || unit != null,
+    amountFromLast: !!previous,
     match,
     confidence,
     alternatives: matches.filter((m) => m !== match),
@@ -271,12 +310,14 @@ const ACTIVITY_CANDIDATES: MatchCandidate[] = ACTIVITIES.map((a) => ({
   useCount: 0,
 }));
 
-function findActivity(query: string, plan: TrainingPlan): { def: ActivityDef; score: number } | null {
+function findActivity(query: string, sessions: PlannedSession[]): { def: ActivityDef; score: number; session?: PlannedSession } | null {
   const q = query.trim();
   if (!q) return null;
   if (MAIN_TRAINING_WORDS.some((w) => q === w || q.split(' ').includes(w))) {
-    const def = getActivity(plan.session.activityId);
-    if (def) return { def, score: 1 };
+    // „Training“ ohne Zusatz = erste geplante Einheit des Tages
+    const session = sessions[0];
+    const def = getActivity(session?.activityId ?? 'krafttraining');
+    if (def) return { def, score: 1, session };
   }
   const [top] = matchCandidates(q, ACTIVITY_CANDIDATES, 1);
   if (!top || top.score < MATCH_THRESHOLD) return null;
@@ -300,21 +341,29 @@ function parseActivitySegment(segment: string, ctx: ParseContext): ParsedActivit
     rest = rest.replace(dist[0], ' ');
   }
   rest = rest.replace(/\b(?:lang|gelaufen|gejoggt|geradelt|gefahren|geschwommen|trainiert)\b/g, (m) => (m === 'trainiert' ? 'training' : ' '));
+  let intensity: Intensity | null = null;
+  if (new RegExp(LIGHT_WORDS).test(rest)) intensity = 'light';
+  else if (new RegExp(HARD_WORDS).test(rest)) intensity = 'hard';
+  rest = rest.replace(new RegExp(LIGHT_WORDS, 'g'), ' ').replace(new RegExp(HARD_WORDS, 'g'), ' ');
   rest = rest.replace(/\s+/g, ' ').trim();
 
-  const found = findActivity(rest, ctx.plan);
+  const found = findActivity(rest, ctx.sessions);
   const hasMeasure = durationMin != null || km != null;
   if (!found && !hasMeasure) return null;
 
+  const def = found?.def;
+  // Passende Einheit aus dem Plan liefert Standarddauer, Intensität und ggf. den Uhr-Wert
+  const session = found?.session ?? (def ? ctx.sessions.find((s) => sameTrainingKind(def.id, s.activityId)) : undefined);
   let durationEstimated = false;
-  if (durationMin == null && km != null && found) durationMin = durationFromDistance(found.def, km);
+  if (durationMin == null && km != null && def) durationMin = durationFromDistance(def, km);
   if (durationMin == null) {
-    durationMin = found && found.def.id === ctx.plan.session.activityId ? ctx.plan.session.durationMin : 30;
+    durationMin = session?.durationMin ?? 30;
     durationEstimated = true;
   }
-  const def = found?.def;
-  const met = def?.met ?? 5;
-  const kcal = netActivityKcal(met, ctx.weightKg, durationMin);
+  const level: Intensity = intensity ?? session?.intensity ?? 'normal';
+  const met = def ? metFor(def.id, level) : Math.round(DEFAULT_MET * INTENSITY_FACTOR[level] * 10) / 10;
+  const fromWatch = durationEstimated && session?.kcal != null && !!def && session.activityId === def.id;
+  const kcal = fromWatch ? session!.kcal! : netActivityKcal(met, ctx.weightKg, durationMin);
   return {
     kind: 'activity',
     raw: segment,
@@ -324,8 +373,10 @@ function parseActivitySegment(segment: string, ctx: ParseContext): ParsedActivit
     durationMin: Math.round(durationMin),
     durationEstimated,
     met,
+    intensity: level,
     kcal: Math.round(kcal),
-    likelyMain: ctx.dayType === 'training' && !!def && matchesMainSession(def.id, ctx.plan.session),
+    kcalManual: fromWatch,
+    likelyMain: !!def && ctx.sessions.some((s) => sameTrainingKind(def.id, s.activityId)),
     known: !!def,
   };
 }
@@ -355,6 +406,11 @@ export function parseFreeText(text: string, ctx: ParseContext): ParseResult {
 
   const items: ParsedItem[] = [];
   for (const segment of splitSegments(prepared)) {
+    const steps = parseSteps(segment);
+    if (steps != null) {
+      items.push({ kind: 'steps', raw: segment, steps });
+      continue;
+    }
     const hasMeasure = DURATION.test(segment) || DISTANCE.test(segment);
     // Aktivität nur, wenn Dauer/Distanz + bekannte Sportart vorliegt – sonst gewinnt ein klarer Lebensmittel-Treffer
     const activity = parseActivitySegment(segment, ctx);
@@ -362,7 +418,7 @@ export function parseFreeText(text: string, ctx: ParseContext): ParseResult {
       items.push(activity);
       continue;
     }
-    const food = parseFoodSegment(segment, candidates, lookup);
+    const food = parseFoodSegment(segment, candidates, lookup, ctx.lastPortions);
     if (activity) {
       const foodWins = food.match && food.match.score >= (hasMeasure ? MATCH_THRESHOLD : 0.95);
       items.push(foodWins ? food : activity);

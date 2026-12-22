@@ -95,6 +95,9 @@ export interface FoodEntry extends SyncMeta {
 
 export type ActivityRole = 'auto' | 'main' | 'extra';
 
+/** Intensität einer Einheit: Locker / Normal / Hart (skaliert den MET-Wert, CLAUDE.md §4.6). */
+export type Intensity = 'light' | 'normal' | 'hard';
+
 export interface ActivityEntry extends SyncMeta {
   kind: 'activity';
   date: ISODate;
@@ -102,9 +105,14 @@ export interface ActivityEntry extends SyncMeta {
   name: string;
   durationMin: number;
   met?: number;
+  intensity?: Intensity;
   /** Netto-kcal über dem Grundumsatz. */
   kcal: number;
+  /** kcal stammen von der Sportuhr (nicht aus MET geschätzt). */
+  kcalManual?: boolean;
   role: ActivityRole;
+  /** Verknüpfte Einheit aus dem Wochenplan („Erledigt“); sonst automatische Zuordnung. */
+  planSessionId?: string;
 }
 
 export type LogEntry = FoodEntry | ActivityEntry;
@@ -114,7 +122,14 @@ export type DayType = 'training' | 'rest';
 /** Pro-Tag-Daten; id = date. */
 export interface DayRecord extends SyncMeta {
   date: ISODate;
+  /** Manuell umgeschaltet; sonst gilt der Wochenplan. */
   dayType?: DayType;
+  /** ids geplanter Einheiten, die an diesem Tag ausfallen („Fällt aus“). */
+  skipped?: string[];
+  /** Schritte des Tages (über der Alltags-Basis gibt es Extra-kcal, CLAUDE.md §4.5). */
+  steps?: number;
+  /** An diesem Tag abgehakte Übungen (ids aus core/exercises.ts) – für die Wochen-Abdeckung. */
+  exercises?: string[];
 }
 
 export interface WeighIn extends SyncMeta {
@@ -135,6 +150,8 @@ export interface Profile {
   activityLevel: ActivityLevel;
   bodyFatPct: number | null;
   bmrFormula: BmrFormula;
+  /** Typische Schritte pro Tag (Alltags-Basis); null/fehlt = aus der Alltagsaktivität. */
+  stepBase?: number | null;
   updatedAt: number;
 }
 
@@ -147,21 +164,25 @@ export interface Goals {
   targetRatePctPerWeek: number;
   proteinPerKg: number;
   fatPerKg: number;
-  trainingKcalOverride: number | null;
   trainingExtraCarbPct: number;
   extraActivityCreditPct: number;
   updatedAt: number;
 }
 
-export interface TrainingSession {
+/** Eine geplante Trainingseinheit im Wochenplan. */
+export interface PlannedSession {
+  /** Stabile id (für „Fällt aus“ und „Erledigt“). */
+  id: string;
   activityId: string;
   durationMin: number;
+  intensity: Intensity;
+  /** Netto-kcal laut Sportuhr statt MET-Schätzung; null = schätzen. */
+  kcal: number | null;
 }
 
 export interface TrainingPlan {
-  /** Index 0 = Montag … 6 = Sonntag. */
-  weekdays: boolean[];
-  session: TrainingSession;
+  /** Länge 7, Index 0 = Montag … 6 = Sonntag; leere Liste = Ruhetag. */
+  days: PlannedSession[][];
   updatedAt: number;
 }
 
@@ -189,9 +210,15 @@ export interface AutopilotState {
   updatedAt: number;
 }
 
+export type Equipment = 'gym' | 'home' | 'body';
+
 export interface Settings {
   onboardingDone: boolean;
   aiModel: string;
+  /** Ausrüstungsfilter im Training-Reiter (Studio / Kurzhanteln / ohne Geräte). */
+  trainingEquipment?: Equipment;
+  /** Vorlieben und No-Gos für KI-Mahlzeitenvorschläge (Freitext, geht nur an die KI-Vorschläge). */
+  coachPrefs?: string;
   updatedAt: number;
 }
 
@@ -211,6 +238,20 @@ export interface AppData {
 export type CollectionName = 'foods' | 'entries' | 'weighIns' | 'days';
 export type DocName = 'profile' | 'goals' | 'plan' | 'autopilot' | 'settings';
 
+export type SessionStatus = 'planned' | 'done' | 'skipped';
+
+/** Stand einer geplanten Einheit an einem Tag (core/activities.ts). */
+export interface SessionState {
+  session: PlannedSession;
+  status: SessionStatus;
+  /** Geplante Netto-kcal (Uhr-Wert oder MET-Schätzung). */
+  plannedKcal: number;
+  /** Eingetragenes Training, das die Einheit ersetzt (status 'done'). */
+  entry: ActivityEntry | null;
+  /** kcal, die ins Trainingstag-Ziel eingehen: eingetragen ersetzt geplant, ausgefallen = 0. */
+  kcal: number;
+}
+
 /** Berechnete Tagesziele (core/targets.ts). */
 export interface DayTargets {
   date: ISODate;
@@ -219,14 +260,21 @@ export interface DayTargets {
   bmr: number;
   pal: number;
   maintenance: number;
+  /** Summe der Einheiten des Tages (geplant bzw. eingetragen, ohne ausgefallene). */
   trainingBonus: number;
+  sessions: SessionState[];
   phaseOffsetKcal: number;
   autopilotKcal: number;
   floorKcal: number;
   floorActive: boolean;
   /** Ziel ohne Extra-Sport. */
   baseKcal: number;
+  /** Gutgeschriebener Extra-Sport inkl. Schritte (nach Anteil extraActivityCreditPct). */
   extraActivityKcal: number;
+  steps: number | null;
+  stepBase: number;
+  /** Netto-kcal der Schritte über der Basis (vor dem Anteil). */
+  stepsKcal: number;
   /** Ziel inkl. Extra-Sport. */
   kcal: number;
   protein: number;

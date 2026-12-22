@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { parseFreeText, type ParsedActivity, type ParsedFood } from '../src/core/parser';
 import { CATALOG } from '../src/core/catalog';
 import type { Food } from '../src/types';
-import { plan } from './helpers';
+import { sessionsFor } from '../src/core/targets';
+import { plan, TODAY } from './helpers';
 
-const ctx = (over = {}) => ({ foods: [] as Food[], catalog: CATALOG, weightKg: 80, dayType: 'training' as const, plan: plan(), ...over });
+// TODAY = Montag = Trainingstag mit Krafttraining 60 min im Standardplan
+const ctx = (over = {}) => ({ foods: [] as Food[], catalog: CATALOG, weightKg: 80, sessions: sessionsFor(TODAY, 'training', plan()), ...over });
 const parse = (t: string, over = {}) => parseFreeText(t, ctx(over));
 const food = (t: string, over = {}) => parse(t, over).items[0] as ParsedFood;
 const act = (t: string) => parse(t).items[0] as ParsedActivity;
@@ -73,7 +75,7 @@ describe('Freitext-Parser', () => {
   });
 
   it('Ruhetag: Krafttraining ist kein Haupttraining', () => {
-    const a = parse('1h Krafttraining', { dayType: 'rest' }).items[0] as ParsedActivity;
+    const a = parse('1h Krafttraining', { sessions: [] }).items[0] as ParsedActivity;
     expect(a.likelyMain).toBe(false);
   });
 
@@ -95,5 +97,54 @@ describe('Freitext-Parser', () => {
 
   it('h-Milch ist kein Sport', () => {
     expect(parse('1 h-milch').items[0].kind).toBe('food');
+  });
+
+  it.each([
+    ['9500 Schritte', 9500],
+    ['9.500 Schritte', 9500],
+    ['9,5k Schritte', 9500],
+    ['Schritte 12000', 12000],
+    ['12 000 Schritte gegangen', 12000],
+  ])('%s → %d Schritte', (text, steps) => {
+    const r = parse(text);
+    expect(r.items).toEqual([{ kind: 'steps', raw: expect.any(String), steps }]);
+  });
+
+  it('Schritte neben Essen und Sport', () => {
+    const r = parse('100 g Skyr, 30 min Rad und 8000 Schritte');
+    expect(r.items.map((i) => i.kind)).toEqual(['food', 'activity', 'steps']);
+  });
+
+  it('Intensität aus dem Text: locker × 0,8, hart × 1,2', () => {
+    const light = act('45 min lockeres Joggen');
+    expect(light.activityId).toBe('joggen');
+    expect(light.intensity).toBe('light');
+    expect(light.kcal).toBe(324); // (6,4 − 1) × 80 × 0,75
+    const hard = act('1h hartes Krafttraining');
+    expect(hard.intensity).toBe('hard');
+    expect(hard.kcal).toBe(400); // (6 − 1) × 80 × 1
+  });
+
+  it('„Training“ = erste geplante Einheit mit deren Dauer, Intensität und Uhr-Wert', () => {
+    const sessions = [{ id: 'p', activityId: 'kraft_push', durationMin: 75, intensity: 'hard' as const, kcal: 480 }];
+    const a = parse('Training', { sessions }).items[0] as ParsedActivity;
+    expect(a).toMatchObject({ activityId: 'kraft_push', durationMin: 75, intensity: 'hard', kcal: 480, kcalManual: true, likelyMain: true });
+    // mit eigener Dauer gilt die Schätzung statt des Uhr-Werts
+    const b = parse('Training 60 min', { sessions }).items[0] as ParsedActivity;
+    expect(b.kcalManual).toBe(false);
+    expect(b.durationMin).toBe(60);
+  });
+
+  it('ohne Menge: wie zuletzt (nur bei sicherem Treffer in „Meine Lebensmittel“)', () => {
+    const mine: Food = {
+      id: 'my-mozz', createdAt: 1, updatedAt: 1, name: 'Mozzarella', aliases: ['mozzarella'], baseUnit: 'g',
+      per100: { kcal: 250, protein: 19, carbs: 1, fat: 19 }, servings: [{ label: 'Kugel', grams: 125 }], defaultServing: 'Kugel',
+      source: 'catalog', catalogId: 'mozzarella', favorite: false, useCount: 3,
+    };
+    const lastPortions = new Map([['my-mozz', { amount: 60, unit: 'g', grams: 60, at: 1 }]]);
+    const f = food('Mozzarella', { foods: [mine], lastPortions });
+    expect(f).toMatchObject({ amount: 60, unit: 'g', grams: 60, amountFromLast: true });
+    const explicit = food('1 Kugel Mozzarella', { foods: [mine], lastPortions });
+    expect(explicit).toMatchObject({ amount: 1, unit: 'Kugel', grams: 125, amountFromLast: false });
   });
 });
