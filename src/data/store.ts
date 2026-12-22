@@ -1,22 +1,22 @@
 // App-State + Actions + Persistenz. Einzige Schreibstelle für Nutzerdaten (CLAUDE.md §2, Regel 6).
 // Jede Action aktualisiert den State unveränderlich und speichert die geänderten Datensätze sofort.
 import type {
-  ActivityEntry, AppData, AutopilotAdjustment, AutopilotState, DayRecord, DayType, Food, FoodEntry,
-  Goals, ISODate, LogEntry, MealSlot, PhaseId, Profile, Settings, SyncMeta, TrainingPlan, WeighIn,
+  ActivityEntry, AppData, AutopilotAdjustment, AutopilotState, DayRecord, DayType, Equipment, Food, FoodEntry,
+  Goals, ISODate, LogEntry, MealSlot, PhaseId, PlannedSession, Profile, Settings, SyncMeta, TrainingPlan, WeighIn,
 } from '../types';
-import { todayISO, weekdayIndex } from '../core/dates';
+import { todayISO } from '../core/dates';
 import { uuid } from '../core/ids';
 import { getCatalogFood } from '../core/catalog';
 import { DEFAULT_AI_MODEL } from '../core/constants';
 import { createDemoData } from '../core/demo';
 import {
-  copyCatalogFood, defaultPortion, makeFoodEntry, newFood, nutritionChanged, recalcEntryFromFood, recipeToDraft, rescaleEntry,
+  copyCatalogFood, lastPortions, makeFoodEntry, newFood, nutritionChanged, recalcEntryFromFood, quickPortion, recipeToDraft, rescaleEntry,
   cleanFoodDraft, type EntryAmount, type FoodDraft, type FoodLogItem, type FoodRef, type RecipeDraft,
 } from '../core/foods';
-import type { ActivityDraft } from '../core/activities';
-import { applyPhaseDefaults, dayTypeFor, defaultAutopilot, defaultGoals, defaultPlan } from '../core/targets';
+import { activityName, metFor, plannedSessionKcal, type ActivityDraft } from '../core/activities';
+import { applyPhaseDefaults, calcWeight, dayTypeFor, defaultAutopilot, defaultGoals, defaultPlan, planDayType } from '../core/targets';
 import { resetAutopilot, runAutopilot, undoLastAdjustment } from '../core/autopilot';
-import { buildExport, EMPTY_DATA, mergeAppData, replaceAppData, type ExportFile, type ImportSummary } from '../core/sync';
+import { buildExport, EMPTY_DATA, mergeAppData, replaceAppData, upgradeData, type ExportFile, type ImportSummary } from '../core/sync';
 import { COLLECTIONS, DOCS, MemoryAdapter, openStorage, type StorageAdapter, type StorageKind, type WriteBatch } from './db';
 import { hasApiKey, saveApiKey } from './secrets';
 
@@ -142,6 +142,14 @@ export async function initStore(opts: InitOptions = {}): Promise<void> {
     data = { ...EMPTY_DATA };
     state = { ...state, saveError: 'Gespeicherte Daten konnten nicht geladen werden.' };
   }
+  // Ältere gespeicherte Formate (z. B. Wochenplan aus Schema 1) einmalig umwandeln und zurückschreiben
+  const upgraded = upgradeData(data);
+  if (upgraded.changed.length) {
+    data = upgraded.data;
+    const docs: WriteBatch['docs'] = {};
+    for (const k of upgraded.changed) docs[k] = data[k] as never;
+    void enqueue(() => adapter.write({ docs }));
+  }
   setState({ ready: true, data, storage: adapter.kind, hasApiKey: hasApiKey() });
 
   if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined' && !channel) {
@@ -159,7 +167,7 @@ export async function initStore(opts: InitOptions = {}): Promise<void> {
 /** Daten neu laden (z. B. nachdem ein anderer Tab gespeichert hat). */
 export function reloadFromStorage(): Promise<void> {
   return enqueue(async () => {
-    const data = await adapter.loadAll();
+    const data = upgradeData(await adapter.loadAll()).data;
     setState({ data });
   });
 }
@@ -225,18 +233,70 @@ export function updatePlan(patch: Partial<Omit<TrainingPlan, 'updatedAt'>>): voi
   commit({ plan: { ...cur, ...patch, updatedAt: clock.now() } });
 }
 
+/** Tages-Datensatz (id = Datum) anlegen bzw. ändern. */
+function patchDay(date: ISODate, patch: (cur: DayRecord) => Partial<DayRecord>): void {
+  const now = clock.now();
+  const existing = state.data.days.find((d) => d.id === date);
+  const base: DayRecord = existing ? { ...existing, deleted: undefined } : { id: date, date, createdAt: now, updatedAt: now };
+  commit({ days: [{ ...base, ...patch(base), updatedAt: now }] });
+}
+
+export const getDayRecord = (date: ISODate): DayRecord | undefined => state.data.days.find((d) => d.id === date && !d.deleted);
+
 /** Tagestyp für ein Datum umschalten. Entspricht er wieder dem Plan, wird die Ausnahme entfernt. */
 export function setDayType(date: ISODate, dayType: DayType): void {
   const plan = state.data.plan;
   if (!plan) return;
-  const now = clock.now();
-  const existing = state.data.days.find((d) => d.id === date);
-  const planType: DayType = plan.weekdays[weekdayIndex(date)] ? 'training' : 'rest';
-  const value = dayType === planType ? undefined : dayType;
-  const rec: DayRecord = existing
-    ? { ...existing, dayType: value, deleted: undefined, updatedAt: now }
-    : { id: date, date, dayType: value, createdAt: now, updatedAt: now };
-  commit({ days: [rec] });
+  const value = dayType === planDayType(plan, date) ? undefined : dayType;
+  patchDay(date, () => ({ dayType: value }));
+}
+
+/** Geplante Einheit fällt an diesem Tag aus („Fällt aus“) bzw. findet doch statt („Doch machen“). */
+export function setSessionSkipped(date: ISODate, sessionId: string, skipped: boolean): void {
+  patchDay(date, (cur) => {
+    const list = new Set(cur.skipped ?? []);
+    if (skipped) list.add(sessionId);
+    else list.delete(sessionId);
+    return { skipped: list.size ? [...list] : undefined };
+  });
+}
+
+/** „Erledigt“: geplante Einheit als Training eintragen (ersetzt die geplante Einheit, zählt nicht doppelt). */
+export function completePlannedSession(date: ISODate, session: PlannedSession): ActivityEntry | null {
+  const { profile, weighIns } = state.data;
+  const weightKg = profile ? calcWeight({ profile, weighIns }, date) : 75;
+  const [entry] = logActivities(date, [{
+    activityId: session.activityId,
+    name: activityName(session.activityId),
+    durationMin: session.durationMin,
+    met: metFor(session.activityId, session.intensity),
+    intensity: session.intensity,
+    kcal: plannedSessionKcal(session, weightKg),
+    kcalManual: session.kcal != null || undefined,
+    role: 'main',
+    planSessionId: session.id,
+  }]);
+  if (entry && getDayRecord(date)?.skipped?.includes(session.id)) setSessionSkipped(date, session.id, false);
+  return entry ?? null;
+}
+
+/** Schritte des Tages setzen (null = entfernen). */
+export function setSteps(date: ISODate, steps: number | null): void {
+  const value = steps != null && Number.isFinite(steps) && steps > 0 ? Math.min(199999, Math.round(steps)) : undefined;
+  patchDay(date, () => ({ steps: value }));
+}
+
+/** Übung an einem Tag abhaken bzw. wieder entfernen (Training-Reiter). Liefert den neuen Zustand. */
+export function toggleExerciseDone(date: ISODate, exerciseId: string): boolean {
+  let done = false;
+  patchDay(date, (cur) => {
+    const list = new Set(cur.exercises ?? []);
+    done = !list.has(exerciseId);
+    if (done) list.add(exerciseId);
+    else list.delete(exerciseId);
+    return { exercises: list.size ? [...list] : undefined };
+  });
+  return done;
 }
 
 export function toggleDayType(date: ISODate): DayType | null {
@@ -247,10 +307,14 @@ export function toggleDayType(date: ISODate): DayType | null {
   return next;
 }
 
-export function setAiModel(aiModel: string): void {
+function patchSettings(patch: Partial<Omit<Settings, 'updatedAt'>>): void {
   const cur = state.data.settings ?? { onboardingDone: false, aiModel: DEFAULT_AI_MODEL, updatedAt: 0 };
-  commit({ settings: { ...cur, aiModel, updatedAt: clock.now() } });
+  commit({ settings: { ...cur, ...patch, updatedAt: clock.now() } });
 }
+
+export const setAiModel = (aiModel: string): void => patchSettings({ aiModel });
+export const setTrainingEquipment = (trainingEquipment: Equipment): void => patchSettings({ trainingEquipment });
+export const setCoachPrefs = (text: string): void => patchSettings({ coachPrefs: text.trim().slice(0, 500) || undefined });
 
 export function setApiKey(key: string | null): boolean {
   const ok = saveApiKey(key);
@@ -380,11 +444,12 @@ export function logFoods(date: ISODate, meal: MealSlot, items: FoodLogItem[]): F
   return entries;
 }
 
-/** „Mit einem Tipp“: eine Standardportion eintragen. */
+/** „Mit einem Tipp“: Menge wie zuletzt eintragen (beim ersten Mal die Standardportion). */
 export function quickAdd(foodId: string, date: ISODate, meal: MealSlot): FoodEntry | null {
   const food = getFood(foodId);
   if (!food || food.deleted) return null;
-  return logFoods(date, meal, [{ food: { mine: foodId }, ...defaultPortion(food) }])[0] ?? null;
+  const { amount, unit, grams } = quickPortion(food, lastPortions(state.data.entries).get(foodId));
+  return logFoods(date, meal, [{ food: { mine: foodId }, amount, unit, grams }])[0] ?? null;
 }
 
 export function updateFoodEntry(id: string, patch: Partial<EntryAmount> & { meal?: MealSlot; date?: ISODate }): void {
@@ -406,7 +471,8 @@ export function logActivities(date: ISODate, items: ActivityDraft[]): ActivityEn
     .map((a, i) => ({
       id: uuid(), createdAt: now + i, updatedAt: now + i, kind: 'activity', date,
       activityId: a.activityId, name: a.name.trim() || 'Aktivität', durationMin: Math.round(a.durationMin),
-      met: a.met, kcal: Math.max(0, Math.round(a.kcal)), role: a.role,
+      met: a.met, intensity: a.intensity, kcal: Math.max(0, Math.round(a.kcal)), kcalManual: a.kcalManual || undefined,
+      role: a.role, planSessionId: a.planSessionId,
     }));
   if (entries.length) commit({ entries });
   return entries;

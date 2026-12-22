@@ -12,14 +12,20 @@ Hell/Dunkel folgt dem System). Alle Daten liegen lokal im Browser; eine KI ist o
   (Name oder Barcode), eigene Rezepte (z. B. Proteinshake) als Schnell-Chip mit einem Tipp.
 - **Ziele:** aus Geschlecht, Alter, Größe, Gewicht und Alltagsaktivität; Phasen Diät, Recomp, Erhaltung,
   Lean Bulk, Bulk – alle Werte anpassbar.
-- **Trainings- & Ruhetage:** Wochenplan, pro Tag umschaltbar. Trainingstage bekommen mehr Kalorien (vor allem KH),
-  Protein bleibt gleich. Das Haupttraining zählt nicht doppelt, Extra-Sport kommt obendrauf.
+- **Trainings- & Ruhetage:** Wochenplan mit einer oder mehreren Einheiten pro Tag (Sportart, Dauer, Intensität
+  Locker/Normal/Hart, optional kcal laut Sportuhr), pro Tag umschaltbar. Trainingstage bekommen mehr Kalorien
+  (vor allem KH), Protein bleibt gleich. Einheiten als „Erledigt“ oder „Fällt aus“ markieren; das Haupttraining
+  zählt nicht doppelt, Extra-Sport kommt obendrauf.
+- **Schritte:** Tageswert eintragen (auch per Text: „9500 Schritte“); was über deinem Alltags-Niveau liegt,
+  kommt als Extra-kcal dazu.
+- **Training:** animierte Übungen für Rücken, Brust, Bizeps, Trizeps, Schulter, Nacken und Bauch – fürs Studio,
+  mit Kurzhanteln oder ohne Geräte. Abhaken zeigt, welche Muskelpartien diese Woche noch fehlen.
 - **Gewichts-Autopilot:** 2–3× pro Woche wiegen; einmal pro Woche werden die Kalorien an dein echtes Tempo
   angepasst (gedämpft, mit Sicherheitsgrenze und Rückgängig-Knopf).
 - **Heute-Ansicht:** Ring mit Rest-Kalorien, Balken für Protein/KH/Fett, Einträge nach Frühstück, Mittag,
-  Abend und Snacks, Sport-Karte.
-- **Coach:** „Was soll ich noch essen?“ mit 3 passenden Vorschlägen (lokal berechnet, optional KI-Ideen) und
-  Wochen-Auswertung mit Durchschnitt, Trefferquote und kurzem Feedback.
+  Abend und Snacks (per Ziehen verschiebbar), Schnell-Chips mit der Menge vom letzten Mal, Sport- und Schritte-Karte.
+- **Coach:** „Was soll ich noch essen?“ mit 3 passenden Vorschlägen (lokal berechnet, optional KI-Ideen mit deinen
+  Vorlieben und No-Gos) und Wochen-Auswertung mit Durchschnitt, Trefferquote und kurzem Feedback.
 - **Backup & Abgleich:** Export/Import als JSON; „Zusammenführen“ gleicht Handy und PC ab (neuere Änderung gewinnt).
 
 Die verbindliche Spezifikation (Architektur, Datenstrukturen, alle Formeln) steht in [`CLAUDE.md`](CLAUDE.md).

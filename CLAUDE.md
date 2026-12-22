@@ -48,8 +48,8 @@ src/
     ids.ts            UUID (mit Fallback für unsichere Kontexte)
     constants.ts      Mahlzeiten-Labels, Standard-Mahlzeit nach Uhrzeit, KI-Modelle
     nutrition.ts      Nährwert-Mathe (skalieren, summieren, kcal aus Makros, Rezept-per100)
-    activities.ts     MET-Tabelle, Netto-kcal, Haupttraining vs. Extra-Sport
-    targets.ts        BMR, TDEE, Phasen, Tagesziele (Trainings-/Ruhetag), Autopilot-Korrektur je Tag
+    activities.ts     MET-Tabelle, Intensität, Netto-kcal, Einträge ↔ geplante Einheiten (zählt nicht doppelt)
+    targets.ts        BMR, TDEE, Phasen, Tagesziele (Trainings-/Ruhetag), Schritte, Wochenvorschau, Autopilot-Korrektur je Tag
     weight.ts         Trendgewicht, Regression (kg/Woche)
     autopilot.ts      Wöchentliche Kalorienanpassung inkl. Rückgängig
     catalog.ts        Grundkatalog (~90 Lebensmittel, Richtwerte pro 100 g/ml)
@@ -60,7 +60,8 @@ src/
     coach.ts          „Was soll ich noch essen?“ – 3 Vorschläge per Gitter-Optimierung
     meal-templates.ts Mahlzeiten-Vorlagen für den Coach
     review.ts         Wochen-Auswertung (Durchschnitt, Trefferquote, Feedback)
-    sync.ts           Export-Format, Validierung, Merge (Last-Write-Wins, Tombstones)
+    exercises.ts      Übungskatalog (7 Muskelgruppen, 23 Partien, 64 Übungen), Ausrüstung, Wochen-Abdeckung
+    sync.ts           Export-Format, Validierung, Merge (Last-Write-Wins, Tombstones), Migration Schema 1 → 2
     import-schema.ts  Zod-Schema der Exportdatei (lazy geladen beim Import)
     demo.ts           Deterministische Beispieldaten (Onboarding → „Beispieldaten laden“)
   data/
@@ -80,10 +81,11 @@ src/
     dialogs.tsx       Toasts (mit „Rückgängig“), confirmDialog(), choose()
     ai.ts             withAi(): lädt das KI-Modul lazy, Fehler → Toast
     components/       Ring, MacroBars, Sheet, Fields, Icons, FoodPicker, AmountEditor, FoodEditor,
-                      RecipeEditor, LabelScan, OffSearchSheet, ProfileForms, MealSelect,
-                      WeightChart, WeekBars, charts.ts (Achsen/Ticks)
+                      RecipeEditor, LabelScan, OffSearchSheet, ProfileForms, PlanEditor, MealSelect,
+                      WeightChart, WeekBars, charts.ts (Achsen/Ticks), drag.ts (Ziehen zwischen Mahlzeiten),
+                      ExerciseFigure + figure.ts (Figuren-Geometrie) + figure-data.ts (Haltungen je Übung)
     views/            Today (+ today/: Vorschau-, Hinzufügen-, Eintrags-, Sport-, Ziel-Sheet),
-                      Foods, Weight, Coach, Profile, Onboarding
+                      Foods, Training (lazy geladen), Weight, Coach, Profile, Onboarding
   styles/app.css      Design-Tokens (CSS-Variablen), Hell/Dunkel, Layout
 public/               manifest.webmanifest, favicon.svg, icons/
 tests/                Vitest-Tests der Kernlogik und der Datenschicht
@@ -187,7 +189,10 @@ interface ActivityEntry extends SyncMeta {
   kind: 'activity'; date: ISODate;
   activityId: string;            // ID aus core/activities.ts oder 'custom'
   name: string; durationMin: number; met?: number;
+  intensity?: Intensity;         // §3.3; Standard 'normal'
   kcal: number;                  // NETTO-kcal (über Grundumsatz hinaus), siehe §4.6
+  kcalManual?: boolean;          // kcal laut Sportuhr statt Schätzung
+  planSessionId?: string;        // per „Erledigt“ aus dieser geplanten Einheit entstanden
   role: ActivityRole;            // 'auto' wird zur Laufzeit aufgelöst (§4.6)
 }
 type LogEntry = FoodEntry | ActivityEntry;
@@ -198,15 +203,28 @@ Standard-Mahlzeit nach Uhrzeit: < 10:30 Frühstück, < 14:30 Mittag, < 17:30 Sna
 ### 3.3 Trainingsplan & Tagestyp – Doc `plan`, Store `days`
 
 ```ts
+type Intensity = 'light' | 'normal' | 'hard';   // Locker × 0,8 · Normal × 1,0 · Hart × 1,2 auf den MET-Wert
+interface PlannedSession {
+  id: string; activityId: string; durationMin: number; intensity: Intensity;
+  kcal: number | null;           // Netto-kcal laut Sportuhr; null = Schätzung (§4.6)
+}
 interface TrainingPlan {
-  weekdays: boolean[];           // Länge 7, Index 0 = Montag … 6 = Sonntag; true = Trainingstag
-  session: { activityId: string; durationMin: number };  // Haupttraining (für Trainings-Bonus)
+  days: PlannedSession[][];      // Länge 7, Index 0 = Montag … 6 = Sonntag; leer = Ruhetag, mehrere Einheiten möglich
   updatedAt: number;
 }
-interface DayRecord extends SyncMeta { date: ISODate; dayType?: 'training' | 'rest' } // id = date
+interface DayRecord extends SyncMeta {   // id = date
+  date: ISODate;
+  dayType?: 'training' | 'rest'; // manuell umgeschaltet
+  skipped?: string[];            // IDs geplanter Einheiten, die an diesem Tag ausfallen („Fällt aus“)
+  steps?: number;                // Schritte des Tages
+  exercises?: string[];          // im Reiter „Training“ abgehakte Übungen (IDs aus core/exercises.ts)
+}
 ```
 
-Tagestyp(d) = `days[d].dayType` (manuell umgeschaltet) ?? `plan.weekdays[wochentag(d)]`.
+Tagestyp(d) = `days[d].dayType` (manuell umgeschaltet) ?? (`plan.days[wochentag(d)]` nicht leer ? Training : Ruhe).
+Einheiten(d): Ruhetag → keine; Trainingstag → `plan.days[wochentag(d)]`; ist der Wochentag leer (manuell zum
+Trainingstag gemacht), gilt die Vorlage = Einheiten des ersten Trainingstags im Plan (sonst Krafttraining 60 min).
+Abgehakte Übungen zählen nur für die Wochen-Abdeckung (§6), nicht für Kalorien.
 
 ### 3.4 Gewichtsverlauf – Store `weighIns`
 
@@ -225,6 +243,7 @@ interface Profile {
   weightKg: number;              // Startgewicht, Fallback ohne Wiegungen
   activityLevel: 'sedentary' | 'light' | 'moderate' | 'active' | 'very_active';
   bodyFatPct: number | null; bmrFormula: 'mifflin' | 'katch';
+  stepBase?: number | null;      // Schritte im Alltag (Basis, §4.5); leer = aus activityLevel
   updatedAt: number;
 }
 type PhaseId = 'diet' | 'recomp' | 'maintain' | 'lean_bulk' | 'bulk';
@@ -233,9 +252,8 @@ interface Goals {
   kcalOffsetPct: number;          // Kalorien-Plus/-Minus relativ zur Erhaltung
   targetRatePctPerWeek: number;   // Soll-Tempo in % Körpergewicht pro Woche (negativ = Abnahme)
   proteinPerKg: number; fatPerKg: number;
-  trainingKcalOverride: number | null;  // manueller Trainings-Bonus statt MET-Schätzung
   trainingExtraCarbPct: number;   // Anteil der Mehr-kcal an Trainingstagen, der in KH geht (Rest Fett)
-  extraActivityCreditPct: number; // Anteil der Extra-Sport-kcal, der gutgeschrieben wird
+  extraActivityCreditPct: number; // Anteil der Extra-Sport- und Schritt-kcal, der gutgeschrieben wird
   updatedAt: number;
 }
 interface AutopilotAdjustment {
@@ -248,7 +266,12 @@ interface AutopilotState {
   enabled: boolean; adjustKcal: number;   // kumulierte Korrektur, wirkt auf alle Tage
   lastCheckDate: ISODate | null; history: AutopilotAdjustment[]; updatedAt: number;
 }
-interface Settings { onboardingDone: boolean; aiModel: string; updatedAt: number }
+interface Settings {
+  onboardingDone: boolean; aiModel: string;
+  trainingEquipment?: 'gym' | 'home' | 'body';  // Filter im Reiter „Training“
+  coachPrefs?: string;           // Vorlieben/No-Gos für KI-Mahlzeitenideen (max. 500 Zeichen)
+  updatedAt: number;
+}
 ```
 
 ---
@@ -279,8 +302,11 @@ damit nichts doppelt zählt:
 | very_active | 1,80 | schwere körperliche Arbeit |
 
 - `Erhaltung_Ruhetag = BMR · PAL`
-- `Trainings-Bonus = trainingKcalOverride ?? Netto-kcal(Haupttraining)` (§4.6)
-- `Erhaltung_Trainingstag = Erhaltung_Ruhetag + Trainings-Bonus`
+- `Trainings-Bonus(d) = Σ Einheiten(d)`: erledigt → kcal des Eintrags; fällt aus → 0;
+  geplant → `kcal` laut Uhr ?? Netto-kcal(Sportart, Dauer, Intensität) (§4.6)
+- `Erhaltung_Trainingstag = Erhaltung_Ruhetag + Trainings-Bonus(d)`
+- Beispiel: 80 kg, Krafttraining 60 min Normal = (5 − 1) · 80 · 1 = 320 kcal; dazu Joggen 30 min Hart
+  = (9,6 − 1) · 80 · 0,5 = 344 kcal → Trainings-Bonus 664 kcal.
 
 ### 4.4 Phasen (Standardwerte, alles anpassbar)
 
@@ -308,20 +334,30 @@ KH(t)      = (kcal(t) − 4·Protein − 9·Fett(t)) / 4       → Trainingstage
 ```
 Wird KH < 0, wird KH = 0 gesetzt und Fett auf den Rest reduziert (Warnhinweis `warnings`).
 
-**Extra-Sport** des Tages (nach Rollenauflösung, §4.6) wird obendrauf gutgeschrieben:
-`Extra = Σ kcal(extra) · extraActivityCreditPct/100`; Tagesziel `kcal += Extra`,
+**Extra-Sport und Schritte** des Tages (nach der Zuordnung, §4.6) werden obendrauf gutgeschrieben:
+`Schritt-kcal = max(0, Schritte − Basis) · 0,0004 · w`, Basis = `profile.stepBase` ?? nach Alltagsaktivität
+(sedentary 4.000, light 6.500, moderate 10.000, active 13.000, very_active 15.000) – die Basis steckt schon im PAL.
+`Extra = (Σ kcal(extra) + Schritt-kcal) · extraActivityCreditPct/100`; Tagesziel `kcal += Extra`,
 `KH += Extra · trainingExtraCarbPct/100 / 4`, `Fett += Extra · (1 − trainingExtraCarbPct/100) / 9`, Protein unverändert.
+
+Beispiel Schritte: 10.500 bei Basis 6.500 und 80 kg → 4.000 · 0,0004 · 80 = 128 kcal (davon KH +32 g bei 100 % KH-Anteil).
 
 Rest-Kalorien (Ring) = Tagesziel inkl. Extra − Σ kcal der Food-Einträge.
 
 ### 4.6 Aktivitäten & „Haupttraining zählt nicht doppelt“
 - Netto-kcal = `max(0, MET − 1) · w · Stunden` (Grundumsatz-Anteil abgezogen). MET-Tabelle in
-  `core/activities.ts` (Krafttraining 5,0; Joggen 8,0; Laufen 9,0; Radfahren 7,0; Schwimmen 7,0; Gehen 3,5 …).
+  `core/activities.ts` (Krafttraining 5,0; Push/Pull/Oberkörper 4,8; Beine 5,5; Arme 4,2; Joggen 8,0; Laufen 9,0;
+  Radfahren 7,0; Schwimmen 7,0; Gehen 3,5 …). Intensität: MET · 0,8 (Locker) / 1,0 / 1,2 (Hart), auf 0,1 gerundet.
+- kcal laut Sportuhr (`kcalManual`, bei Einheiten `kcal`) ersetzen die Schätzung.
 - Distanzangaben werden über Richtgeschwindigkeiten in Dauer umgerechnet (Joggen 10, Laufen 12, Gehen 5,
   Nordic Walking 6, Wandern 4,5, Radfahren 18, Rennrad 27, Schwimmen 2,5, Rudern 12, Inlineskaten 15 km/h).
-- Rollen-Auflösung pro Tag (in Erfassungsreihenfolge): `main` → zählt 0 kcal extra; `extra` → zählt;
-  `auto` → **Haupttraining**, wenn Trainingstag UND noch kein Haupttraining an dem Tag UND
-  Aktivität passt zum Plan (gleiche `activityId` oder beide Kategorie `strength`); sonst Extra.
+- Zuordnung pro Tag (`resolveDayActivities`): (1) Einträge mit `planSessionId` gehören fest zu ihrer Einheit.
+  (2) Übrige Einträge in Erfassungsreihenfolge: `extra` → Extra; `auto` → erste freie Einheit derselben Art
+  (gleiche `activityId` oder beide Kategorie `strength`), nicht ausgefallene zuerst; `main` → wie `auto`, sonst
+  irgendeine freie Einheit. Ohne passende Einheit → Extra.
+  (3) Status je Einheit: **erledigt** (kcal des Eintrags ersetzen die Planung), **fällt aus** (`DayRecord.skipped`,
+  0 kcal, Tag bleibt Trainingstag), **geplant** (Plan-kcal). Die Planung ist schon im Ziel; ein Eintrag ersetzt sie
+  nur – so zählt das Haupttraining nie doppelt. Ein ausgefallener Termin, der doch eingetragen wird, gilt als erledigt.
 - Krafttraining an einem Ruhetag zählt als Extra; die UI bietet „Heute zum Trainingstag machen“ an.
 
 ### 4.7 Trendgewicht & Tempo
@@ -357,10 +393,15 @@ Beispiel: Diät, 80 kg, Soll −0,48 kg/Woche, Ist −0,20 → Abweichung +0,28 
 
 - Normalisieren: Kleinschreibung, `½ ¼ ¾` und `1/2` → Dezimal, Dezimalkomma `1,5` → `1.5`.
 - Trennen an `,` `;` `+` `&` Zeilenumbruch und den Wörtern `und`, `sowie`, `mit`, `dazu`, `plus`.
+- Segment = **Schritte**, wenn eine Zahl mit „Schritte“ vorkommt („9500 Schritte“, „9.500“, „9,5k Schritte“,
+  „Schritte 12000“) → setzt die Schritte des Tages (ersetzt den bisherigen Wert, mit Rückgängig).
 - Segment = **Aktivität**, wenn Dauer (`min`, `minuten`, `h`, `std`, `stunde(n)`) oder Distanz (`km`)
   vorkommt und der Rest einer Aktivität aus der MET-Tabelle entspricht (Zahlwörter wie „eine Stunde“ erlaubt).
-  „Training“ ohne Zusatz = Haupttraining aus dem Plan.
-- Sonst **Lebensmittel**: `Menge [Einheit] Name` oder `Name Menge [Einheit]`; ohne Menge → 1 Standardportion.
+  „Training“ ohne Zusatz = erste geplante Einheit des Tages (mit deren Dauer, Intensität und Uhr-kcal), sonst Krafttraining.
+  Intensitätswörter: locker/leicht/gemütlich/ruhig/entspannt → Locker; hart/intensiv/schnell/zügig/schwer → Hart.
+- Sonst **Lebensmittel**: `Menge [Einheit] Name` oder `Name Menge [Einheit]`; ohne Menge → **wie zuletzt**
+  (jüngster Eintrag dieses Lebensmittels, nur bei sicherem Treffer in „Meine Lebensmittel“; Gramm mit der aktuellen
+  Portionsgröße neu gerechnet), sonst 1 Standardportion. Schnell-Chips nutzen dieselbe Regel (`quickPortion`).
   Zahlwörter (ein/eine/zwei…/halbe/anderthalb), `2x`, Einheiten g/kg/ml/l/cl/EL/TL/Stück/Scheibe/Becher/
   Glas/Tasse/Dose/Packung/Portion/Handvoll/Kugel/Riegel/Flasche/Messlöffel/Scoop/Tafel.
 - Zahl ohne Einheit: ≤ 12 und Standardportion vorhanden → Anzahl Portionen („2 Eier“), sonst Gramm („150 Skyr“).
@@ -385,6 +426,13 @@ Lebensmittel falls vorhanden, sonst Katalog) + eigene Rezepte/Favoriten. Gitter-
 Fehlerfunktion (normiert, Überschreitung ×1,5, Protein-Unterschreitung ×1,5):
 `2·e_P² + e_KH² + e_F² + 1,5·e_kcal²`; kcal-Überschreitung > max(50, 5 %) ist ausgeschlossen.
 Top 3 mit unterschiedlicher Hauptzutat; Mahlzeiten-Slot passend zur Tageszeit wird bevorzugt.
+Optionale **Vorlieben & No-Gos** (`settings.coachPrefs`) gehen nur an die KI-Ideen, nicht in die lokale Suche.
+
+**Wochen-Abdeckung (Reiter Training, `core/exercises.ts`):** Partie gilt als trainiert, wenn in der laufenden Woche
+(Montag bis heute) eine abgehakte Übung sie trifft. Filter Ausrüstung: Studio = `gym`, Kurzhanteln = `home` oder `body`,
+Ohne Geräte = `body`. Vorschläge für fehlende Partien: Übungen, die die meisten noch fehlenden Partien treffen.
+„Einheit eintragen“ schlägt die passende Krafteinheit vor (nur Arme → Kraft Arme, Brust/Schulter/Trizeps → Push,
+Rücken/Bizeps → Pull, gemischt → Oberkörper, nur Core/Nacken → Krafttraining).
 
 **Wochen-Auswertung** (7 Tage): Ø kcal/Makros vs. Ø Ziel, erfasste Tage (Tag mit ≥ 1 Food-Eintrag),
 Trefferquote = Anteil erfasster Tage mit |kcal − Ziel| ≤ 10 % **und** Protein ≥ 90 % des Ziels,
@@ -395,7 +443,7 @@ optional KI-Text).
 
 ```ts
 interface ExportFile {
-  app: 'makropilot'; schemaVersion: 1; exportedAt: string;  // ISO-Zeitstempel
+  app: 'makropilot'; schemaVersion: 2; exportedAt: string;  // ISO-Zeitstempel
   data: {
     foods?: Food[]; entries?: LogEntry[]; weighIns?: WeighIn[]; days?: DayRecord[];
     profile?: Profile | null; goals?: Goals | null; plan?: TrainingPlan | null;
@@ -411,6 +459,10 @@ interface ExportFile {
   Das Datenmodell (IDs, `updatedAt`, Tombstones) ist bereits für eine spätere automatische Synchronisation
   (z. B. eigener WebDAV/Cloud-Ordner oder kleiner Sync-Server) ausgelegt – ohne Formatänderung.
 - `schemaVersion` erhöhen + Migration in `core/sync.ts` (`migrateExport`) schreiben, sobald sich Typen inkompatibel ändern.
+- **Schema 1 → 2** (`upgradeData`): `plan.weekdays` + `plan.session` → `plan.days` (je Trainingstag eine Einheit mit
+  ID `plan-<Wochentag>-1`, Intensität Normal, `kcal = goals.trainingKcalOverride`), `trainingKcalOverride` entfällt.
+  Deterministische IDs, damit zwei Geräte beim Upgrade denselben Plan erzeugen. Läuft beim Import und einmalig beim
+  App-Start auf gespeicherten Daten (danach zurückgeschrieben).
 
 ## 8. KI-Integration (`src/ai/`)
 
@@ -422,8 +474,9 @@ interface ExportFile {
   (bei Haiku weglassen). Immer `stop_reason` prüfen (`refusal`, `max_tokens`) bevor `parsed_output` gelesen wird.
 - Browser-Zugriff: `dangerouslyAllowBrowser: true` – vertretbar, weil persönlicher Key auf eigenem Gerät.
 - Gesendet wird nur: Eingabetext bzw. Etikett-Foto (verkleinert, JPEG), aus „Meine Lebensmittel“ je Eintrag
-  `id`, Name, Marke, Basiseinheit, Portionen, bis zu 6 Aliase; beim Coach Restmakros, Mahlzeit, Uhrzeit, Tagestyp.
-  Kein Profil, keine Gewichte, keine Historie. Fehler/Abbruch → `AiError` → deutscher Toast (`ui/ai.ts`).
+  `id`, Name, Marke, Basiseinheit, Portionen, bis zu 6 Aliase; beim Parser Tagestyp und Namen der geplanten Einheiten;
+  beim Coach Restmakros, Mahlzeit, Uhrzeit, Tagestyp und die Vorlieben/No-Gos. Kein Profil, keine Gewichte, keine
+  Historie (Sport-kcal aus KI-Ergebnissen rechnet die App lokal mit dem eigenen Gewicht neu). Fehler/Abbruch → `AiError` → deutscher Toast (`ui/ai.ts`).
 - Verträge (Zod in `ai/schemas.ts`), identisch mit den Subagenten in `.claude/agents/`:
   - `FreeTextParse`: `{ foods: [{ original, name, brand, amount, unit, grams, matchedFoodId, baseUnit,
     per100 {kcal, protein, carbs, fat}, servingLabel, servingGrams, confidence }],
@@ -446,10 +499,17 @@ Wenn sich §4–§8 ändern, beide Agenten-Dateien mit anpassen.
 
 ## 10. UI-Konventionen
 
-- Tabs (Hash-Routing): `#/heute`, `#/essen` (Meine Lebensmittel), `#/gewicht`, `#/coach`, `#/profil`.
+- Tabs (Hash-Routing): `#/heute`, `#/essen` (Meine Lebensmittel), `#/training`, `#/gewicht`, `#/coach`, `#/profil`.
 - Heute: Datumsleiste mit Tagestyp-Schalter, Kalorien-Ring (Rest-kcal), Makro-Balken (P/KH/F),
-  Schnell-Chips (Favoriten/Rezepte/Zuletzt), Mahlzeiten-Karten, Sport-Karte, Universal-Eingabe unten fixiert
+  Schnell-Chips (Favoriten/Rezepte/Zuletzt, Menge wie zuletzt), Mahlzeiten-Karten (Einträge per Griff zwischen
+  Mahlzeiten ziehen oder per Tipp auf den Griff verschieben, mit Rückgängig), Sport-Karte (geplante Einheiten mit
+  „Erledigt“/„Fällt aus“/„Doch machen“), Schritte-Karte, Universal-Eingabe unten fixiert
   (Text, Etikett-Foto, Enter → Vorschau-Sheet).
+- Training (`views/Training.tsx`, per `import()` nachgeladen): Ausrüstung, Wochen-Abdeckung je Muskelgruppe,
+  Übungskarten mit Animation (`ExerciseFigure`: SVG aus `figure.ts`, nur sichtbare Karten laufen, ≈ 30 Bilder/s,
+  bei `prefers-reduced-motion` Standbild bis zum Antippen), „Heute gemacht“, Link „Video ansehen“
+  (YouTube-Suche, öffnet nur auf Klick in neuem Tab, `rel="noopener noreferrer"` – die App selbst lädt nichts von dort).
+  Muskel-Markierung `--c-muscle` (violett, bewusst nicht Orange = Kohlenhydrate).
 - Farben: Protein `--c-protein`, KH `--c-carbs`, Fett `--c-fat` (einzige „bunte“ Datenfarben, CVD-geprüft);
   Ring/Akzent `--c-accent` ist neutrale Tinte; Status (`--c-over`, `--c-good`, `--c-warn`) immer mit Symbol + Text.
 - Diagramme (`WeightChart`, `WeekBars`): Trend = Tinte, Rohwerte = graue Punkte, Soll/Ziel = gestrichelte Linie,

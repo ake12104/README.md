@@ -1,9 +1,10 @@
 // Export-Format, Migration und Zusammenführen (Last-Write-Wins + Tombstones) – CLAUDE.md §7.
-import type { AppData, DayRecord, Food, LogEntry, SyncMeta, WeighIn } from '../types';
+import type { AppData, DayRecord, Food, Goals, LogEntry, PlannedSession, SyncMeta, TrainingPlan, WeighIn } from '../types';
 import { toISODate } from './dates';
 
 export const APP_ID = 'makropilot';
-export const SCHEMA_VERSION = 1;
+/** 2: Wochenplan mit Einheiten je Wochentag (statt ein Haupttraining für alle Trainingstage). */
+export const SCHEMA_VERSION = 2;
 
 export interface ExportFile {
   app: typeof APP_ID;
@@ -29,13 +30,58 @@ function structuredCloneSafe<T>(v: T): T {
   return JSON.parse(JSON.stringify(v)) as T;
 }
 
+/** Wochenplan aus Schema 1: ein Haupttraining für alle markierten Wochentage. */
+export interface LegacyPlan {
+  weekdays: boolean[];
+  session: { activityId: string; durationMin: number };
+  updatedAt: number;
+}
+
+export function isLegacyPlan(plan: unknown): plan is LegacyPlan {
+  return !!plan && typeof plan === 'object' && Array.isArray((plan as LegacyPlan).weekdays) && !Array.isArray((plan as TrainingPlan).days);
+}
+
+/**
+ * Schema 1 → 2: jeder Trainingstag bekommt das bisherige Haupttraining als Einheit (Intensität „Normal“).
+ * Ein manueller Trainings-Bonus (goals.trainingKcalOverride) wird zum Uhr-Wert jeder Einheit.
+ * Die ids sind deterministisch, damit zwei Geräte beim Upgrade denselben Plan erzeugen.
+ */
+export function migrateLegacyPlan(plan: LegacyPlan, kcalOverride: number | null = null): TrainingPlan {
+  const days: PlannedSession[][] = Array.from({ length: 7 }, (_, wd) =>
+    plan.weekdays[wd]
+      ? [{ id: `plan-${wd}-1`, activityId: plan.session.activityId, durationMin: plan.session.durationMin, intensity: 'normal', kcal: kcalOverride }]
+      : [],
+  );
+  return { days, updatedAt: plan.updatedAt };
+}
+
+type LegacyGoals = Goals & { trainingKcalOverride?: number | null };
+
+/** Gespeicherte oder importierte Daten aufs aktuelle Format bringen (idempotent, erkennt alte Formen am Aufbau). */
+export function upgradeData<T extends Partial<AppData>>(data: T): { data: T; changed: ('plan' | 'goals')[] } {
+  const changed: ('plan' | 'goals')[] = [];
+  const out: T = { ...data };
+  const goals = data.goals as LegacyGoals | null | undefined;
+  const override = goals?.trainingKcalOverride ?? null;
+  if (isLegacyPlan(data.plan)) {
+    out.plan = migrateLegacyPlan(data.plan, override);
+    changed.push('plan');
+  }
+  if (goals && 'trainingKcalOverride' in goals) {
+    const { trainingKcalOverride: _dropped, ...rest } = goals;
+    out.goals = rest;
+    changed.push('goals');
+  }
+  return { data: out, changed };
+}
+
 /** Ältere Exportversionen ins aktuelle Format bringen. */
 export function migrateExport(file: ExportFile): ExportFile {
   if (file.schemaVersion > SCHEMA_VERSION) {
     throw new Error(`Die Datei stammt aus einer neueren App-Version (Schema ${file.schemaVersion}). Bitte App aktualisieren.`);
   }
-  // schemaVersion 1 ist aktuell – künftige Migrationen hier schrittweise ergänzen.
-  return file;
+  if (file.schemaVersion === SCHEMA_VERSION && !isLegacyPlan(file.data.plan)) return file;
+  return { ...file, schemaVersion: SCHEMA_VERSION, data: upgradeData(file.data).data };
 }
 
 export interface MergeStats {

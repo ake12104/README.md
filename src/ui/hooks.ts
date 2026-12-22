@@ -74,8 +74,8 @@ export function useDayTargets(date: ISODate): DayTargets | null {
 
 // ---------------------------------------------------------------- Hash-Routing
 
-export type Route = 'heute' | 'essen' | 'gewicht' | 'coach' | 'profil';
-export const ROUTES: Route[] = ['heute', 'essen', 'gewicht', 'coach', 'profil'];
+export type Route = 'heute' | 'essen' | 'training' | 'gewicht' | 'coach' | 'profil';
+export const ROUTES: Route[] = ['heute', 'essen', 'training', 'gewicht', 'coach', 'profil'];
 
 function parseHash(): { route: Route; params: URLSearchParams } {
   const raw = window.location.hash.replace(/^#\/?/, '');

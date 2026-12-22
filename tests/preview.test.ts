@@ -3,6 +3,7 @@ import { CATALOG } from '../src/core/catalog';
 import { parseFreeText } from '../src/core/parser';
 import { aiFoodToPreview, previewFromParse, previewNutrients, previewRoles, setFoodAmount, setFoodRef, toLogItems, unresolvedCount, type PreviewActivity, type PreviewFood } from '../src/core/preview';
 import type { Food } from '../src/types';
+import { sessionsFor } from '../src/core/targets';
 import { activity, plan, TODAY } from './helpers';
 
 const mozz: Food = {
@@ -11,7 +12,8 @@ const mozz: Food = {
   source: 'catalog', catalogId: 'mozzarella', favorite: false, useCount: 4,
 };
 const ctx = { foods: [mozz], catalog: CATALOG, weightKg: 80 };
-const parse = (t: string) => previewFromParse(parseFreeText(t, { ...ctx, dayType: 'training', plan: plan() }), ctx);
+const sessions = sessionsFor(TODAY, 'training', plan());
+const parse = (t: string) => previewFromParse(parseFreeText(t, { ...ctx, sessions }), ctx);
 
 describe('Vorschau der Universal-Eingabe', () => {
   it('Steckbrief-Beispiel → 2 Lebensmittel + 1 Aktivität, bereit zum Eintragen', () => {
@@ -20,7 +22,7 @@ describe('Vorschau der Universal-Eingabe', () => {
     const { foods, activities } = toLogItems(items);
     expect(foods.map((f) => f.food)).toEqual([{ mine: 'my-mozz' }, { catalog: 'ei' }]);
     expect(previewNutrients(items[0] as PreviewFood)?.kcal).toBe(250);
-    expect(activities).toEqual([{ activityId: 'joggen', name: 'Joggen', durationMin: 45, met: 8, kcal: 420, role: 'auto' }]);
+    expect(activities).toEqual([{ activityId: 'joggen', name: 'Joggen', durationMin: 45, met: 8, intensity: 'normal', kcal: 420, role: 'auto' }]);
   });
 
   it('Menge und Einheit ändern', () => {
@@ -61,8 +63,8 @@ describe('Vorschau der Universal-Eingabe', () => {
   it('Haupttraining zählt nicht doppelt: zweites Krafttraining wird Extra', () => {
     const items = parse('1h Krafttraining') as PreviewActivity[];
     const already = [activity(TODAY, 'krafttraining', 320)];
-    expect(previewRoles(items, [], 'training', plan().session).get(items[0].key)).toBe(true);
-    expect(previewRoles(items, already, 'training', plan().session).get(items[0].key)).toBe(false);
-    expect(previewRoles(items, [], 'rest', plan().session).get(items[0].key)).toBe(false);
+    expect(previewRoles(items, [], sessions).get(items[0].key)).toBe(true);
+    expect(previewRoles(items, already, sessions).get(items[0].key)).toBe(false);
+    expect(previewRoles(items, [], []).get(items[0].key)).toBe(false);
   });
 });

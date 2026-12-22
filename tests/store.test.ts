@@ -49,12 +49,12 @@ describe('Speicher-Adapter', () => {
     };
     const a = new LocalStorageAdapter();
     await a.loadAll();
-    await a.write({ records: { foods: [{ id: 'f', createdAt: 1, updatedAt: 1 }] }, docs: { plan: { weekdays: [], session: { activityId: 'x', durationMin: 1 }, updatedAt: 1 } } });
+    await a.write({ records: { foods: [{ id: 'f', createdAt: 1, updatedAt: 1 }] }, docs: { plan: { days: [[{ id: 's', activityId: 'x', durationMin: 1, intensity: 'normal', kcal: null }], [], [], [], [], [], []], updatedAt: 1 } } });
     await a.write({ records: { foods: [{ id: 'f', createdAt: 1, updatedAt: 5 }] } });
     const b = new LocalStorageAdapter();
     const loaded = await b.loadAll();
     expect(loaded.foods).toEqual([{ id: 'f', createdAt: 1, updatedAt: 5 }]);
-    expect(loaded.plan?.session.activityId).toBe('x');
+    expect(loaded.plan?.days[0][0].activityId).toBe('x');
     delete (globalThis as Record<string, unknown>).localStorage;
   });
 });
@@ -69,7 +69,7 @@ describe('Store-Actions', () => {
     const d = store.getState().data;
     expect(d.goals?.phase).toBe('diet');
     expect(d.goals?.phaseStartDate).toBe(TODAY);
-    expect(d.plan?.weekdays).toHaveLength(7);
+    expect(d.plan?.days).toHaveLength(7);
     expect(d.autopilot?.enabled).toBe(true);
     expect(d.settings?.onboardingDone).toBe(true);
   });
@@ -169,5 +169,70 @@ describe('Persistenz & Import', () => {
     store.completeOnboarding({ profile, phase: 'diet' });
     await store.importData(buildExport(createDemoData(TODAY, NOW), NOW), 'replace');
     expect(store.getState().data.profile?.heightCm).toBe(181);
+  });
+
+  it('alter Wochenplan (Schema 1) wird beim Laden umgewandelt und zurückgeschrieben', async () => {
+    const legacy = {
+      ...EMPTY_DATA,
+      plan: { weekdays: [true, false, false, true, false, false, false], session: { activityId: 'krafttraining', durationMin: 50 }, updatedAt: 3 },
+      goals: { ...createDemoData(TODAY, NOW).goals!, trainingKcalOverride: 350 },
+    };
+    const adapter = await freshStore(new MemoryAdapter(legacy as never));
+    const plan = store.getState().data.plan!;
+    expect(plan.days.map((d) => d.length)).toEqual([1, 0, 0, 1, 0, 0, 0]);
+    expect(plan.days[3][0]).toMatchObject({ activityId: 'krafttraining', durationMin: 50, kcal: 350 });
+    await store.flush();
+    const stored = await adapter.loadAll();
+    expect(stored.plan).toEqual(plan);
+    expect('trainingKcalOverride' in (stored.goals as object)).toBe(false);
+  });
+});
+
+describe('Trainingsplan, Schritte, Übungen', () => {
+  beforeEach(async () => {
+    await freshStore();
+    store.completeOnboarding({ profile, phase: 'diet' });
+  });
+
+  it('„Erledigt“ trägt die Einheit ein, „Fällt aus“ und „Doch machen“ setzen den Tag', () => {
+    const session = store.getState().data.plan!.days[0][0]; // TODAY = Montag
+    store.setSessionSkipped(TODAY, session.id, true);
+    expect(store.getDayRecord(TODAY)?.skipped).toEqual([session.id]);
+    const entry = store.completePlannedSession(TODAY, session)!;
+    expect(entry).toMatchObject({ activityId: 'krafttraining', durationMin: 60, role: 'main', planSessionId: session.id, kcal: 320 });
+    expect(store.getDayRecord(TODAY)?.skipped).toBeUndefined();
+  });
+
+  it('Schritte setzen und entfernen; Übungen abhaken', () => {
+    store.setSteps(TODAY, 9876.4);
+    expect(store.getDayRecord(TODAY)?.steps).toBe(9876);
+    store.setSteps(TODAY, null);
+    expect(store.getDayRecord(TODAY)?.steps).toBeUndefined();
+    expect(store.toggleExerciseDone(TODAY, 'pushup')).toBe(true);
+    expect(store.getDayRecord(TODAY)?.exercises).toEqual(['pushup']);
+    expect(store.toggleExerciseDone(TODAY, 'pushup')).toBe(false);
+    expect(store.getDayRecord(TODAY)?.exercises).toBeUndefined();
+  });
+
+  it('Schnell-Hinzufügen nimmt die Menge wie zuletzt', () => {
+    const [first] = store.logFoods(TODAY, 'breakfast', [{ food: { catalog: 'skyr' }, amount: 250, unit: 'g', grams: 250 }]);
+    const again = store.quickAdd(first.foodId, TODAY, 'snacks');
+    expect(again).toMatchObject({ amount: 250, unit: 'g', grams: 250, meal: 'snacks' });
+  });
+
+  it('Eintrag in andere Mahlzeit verschieben', () => {
+    const [e] = store.logFoods(TODAY, 'breakfast', [{ food: { catalog: 'ei' }, amount: 2, unit: 'Stück', grams: 120 }]);
+    store.updateFoodEntry(e.id, { meal: 'dinner' });
+    const moved = store.getState().data.entries.find((x) => x.id === e.id) as FoodEntry;
+    expect(moved.meal).toBe('dinner');
+    expect(moved.grams).toBe(120);
+  });
+
+  it('Coach-Vorlieben und Geräte-Auswahl landen in den Einstellungen', () => {
+    store.setCoachPrefs('  vegetarisch, keine Pilze  ');
+    store.setTrainingEquipment('home');
+    expect(store.getState().data.settings).toMatchObject({ coachPrefs: 'vegetarisch, keine Pilze', trainingEquipment: 'home' });
+    store.setCoachPrefs('   ');
+    expect(store.getState().data.settings?.coachPrefs).toBeUndefined();
   });
 });

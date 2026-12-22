@@ -1,5 +1,5 @@
 // Reine Helfer rund um „Meine Lebensmittel“ und Einträge (Kopien, Bereinigung, Snapshots).
-import type { BaseUnit, CatalogFood, Food, FoodEntry, FoodSource, ISODate, MealSlot, Nutrients, RecipeIngredient, RecipeInfo, Serving } from '../types';
+import type { BaseUnit, CatalogFood, Food, FoodEntry, FoodSource, ISODate, LogEntry, MealSlot, Nutrients, RecipeIngredient, RecipeInfo, Serving } from '../types';
 import { uuid } from './ids';
 import { buildFoodCandidates, matchCandidates, normalizeText } from './matching';
 import { recipePer100, resolveAmountToGrams, round, roundNutrients, scaleNutrients } from './nutrition';
@@ -122,6 +122,35 @@ export function mainServing(food: Pick<Food, 'servings' | 'defaultServing'>): Se
 export function defaultPortion(food: Pick<Food, 'servings' | 'defaultServing' | 'baseUnit'>): { amount: number; unit: string; grams: number } {
   const s = mainServing(food);
   return s ? { amount: 1, unit: s.label, grams: s.grams } : { amount: 100, unit: food.baseUnit, grams: 100 };
+}
+
+/** Zuletzt eingetragene Menge eines Lebensmittels („Menge wie zuletzt“). */
+export interface LastPortion {
+  amount: number;
+  unit: string;
+  grams: number;
+  /** createdAt des Eintrags */
+  at: number;
+}
+
+/** Jüngster Eintrag je Lebensmittel (nachträglich korrigierte Mengen zählen, gelöschte nicht). */
+export function lastPortions(entries: readonly LogEntry[]): Map<string, LastPortion> {
+  const out = new Map<string, LastPortion>();
+  for (const e of entries) {
+    if (e.kind !== 'food' || e.deleted || !(e.grams > 0)) continue;
+    const cur = out.get(e.foodId);
+    if (!cur || e.createdAt > cur.at) out.set(e.foodId, { amount: e.amount, unit: e.unit, grams: e.grams, at: e.createdAt });
+  }
+  return out;
+}
+
+/** Menge fürs Schnell-Hinzufügen: wie zuletzt (mit den aktuellen Portionsgrößen), sonst Standardportion. */
+export function quickPortion(food: Pick<Food, 'servings' | 'defaultServing' | 'baseUnit'>, last?: LastPortion | null): EntryAmount & { fromLast: boolean } {
+  if (last && last.amount > 0) {
+    const per = gramsPerUnit(food, last.unit);
+    return { amount: last.amount, unit: last.unit, grams: per != null ? last.amount * per : last.grams, fromLast: true };
+  }
+  return { ...defaultPortion(food), fromLast: false };
 }
 
 /** Ein Lebensmittel für einen Eintrag: vorhandenes eigenes, Katalog (wird beim Eintragen kopiert) oder neuer Entwurf. */

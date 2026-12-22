@@ -1,6 +1,6 @@
 // Aufschlüsselung des Tagesziels: BMR → Erhaltung → Phase → Autopilot → Sicherheitsgrenze → Extra-Sport (CLAUDE.md §4).
-import type { DayTargets } from '../../../types';
-import { getActivity } from '../../../core/activities';
+import type { DayTargets, SessionState } from '../../../types';
+import { activityName, INTENSITY_LABELS } from '../../../core/activities';
 import { PHASES } from '../../../core/targets';
 import { fmtFixed, fmtInt, fmtKg, fmtNum, fmtSigned } from '../../format';
 import { navigate, useData } from '../../hooks';
@@ -16,12 +16,17 @@ export function TargetSheet({ targets, onClose }: { targets: DayTargets | null; 
 }
 
 function TargetBody({ t, onClose }: { t: DayTargets; onClose: () => void }) {
-  const { profile, goals, plan, weighIns } = useData();
-  if (!profile || !goals || !plan) return null;
+  const { profile, goals, weighIns } = useData();
+  if (!profile || !goals) return null;
   const formula = profile.bmrFormula === 'katch' && profile.bodyFatPct != null ? 'Katch-McArdle' : 'Mifflin-St Jeor';
   // Aus den gerundeten Endwerten abgeleitet, damit die Zeilen exakt aufaddieren
   const maintenanceRest = t.maintenance - (t.dayType === 'training' ? t.trainingBonus : 0);
-  const session = getActivity(plan.session.activityId);
+  // Gerundete Einheiten so verteilen, dass sie exakt den Trainings-Bonus ergeben
+  const sessionKcal = t.sessions.map((s) => Math.round(s.kcal));
+  if (sessionKcal.length) sessionKcal[sessionKcal.length - 1] += t.trainingBonus - sessionKcal.reduce((a, b) => a + b, 0);
+  const credit = goals.extraActivityCreditPct / 100;
+  const stepsCredited = Math.round(t.stepsKcal * credit);
+  const sportCredited = t.extraActivityKcal - stepsCredited;
   const phase = PHASES[goals.phase];
   const kcal = (n: number) => `${fmtInt(n)} kcal`;
   const signed = (n: number) => `${fmtSigned(Math.round(n))} kcal`;
@@ -39,16 +44,25 @@ function TargetBody({ t, onClose }: { t: DayTargets; onClose: () => void }) {
             <td>× Alltagsaktivität (PAL {fmtFixed(t.pal, 2)})</td>
             <td>{kcal(maintenanceRest)}</td>
           </tr>
-          {t.dayType === 'training' && (
+          {t.dayType === 'training' &&
+            t.sessions.map((s, i) => (
+              <tr key={s.session.id}>
+                <td>
+                  + {activityName(s.session.activityId)}
+                  <br />
+                  <small class="muted">{sessionNote(s)}</small>
+                </td>
+                <td>{signed(sessionKcal[i])}</td>
+              </tr>
+            ))}
+          {t.dayType === 'training' && t.sessions.length === 0 && (
             <tr>
               <td>
-                + Trainings-Bonus
+                + Training
                 <br />
-                <small class="muted">
-                  {goals.trainingKcalOverride != null ? 'manuell festgelegt' : `${session?.name ?? 'Training'}, ${plan.session.durationMin} min (Netto-kcal)`}
-                </small>
+                <small class="muted">keine Einheit geplant</small>
               </td>
-              <td>{signed(t.trainingBonus)}</td>
+              <td>{signed(0)}</td>
             </tr>
           )}
           <tr class="total">
@@ -83,13 +97,26 @@ function TargetBody({ t, onClose }: { t: DayTargets; onClose: () => void }) {
             <td>Basisziel</td>
             <td>{kcal(t.baseKcal)}</td>
           </tr>
-          {t.extraActivityKcal > 0 && (
+          {sportCredited > 0 && (
             <tr>
               <td>
                 + Extra-Sport
                 {goals.extraActivityCreditPct !== 100 && <small class="muted"> ({goals.extraActivityCreditPct} % angerechnet)</small>}
               </td>
-              <td>{signed(t.extraActivityKcal)}</td>
+              <td>{signed(sportCredited)}</td>
+            </tr>
+          )}
+          {stepsCredited > 0 && t.steps != null && (
+            <tr>
+              <td>
+                + Schritte
+                <br />
+                <small class="muted">
+                  {fmtInt(t.steps)} statt Basis {fmtInt(t.stepBase)}
+                  {goals.extraActivityCreditPct !== 100 ? ` · ${goals.extraActivityCreditPct} % angerechnet` : ''}
+                </small>
+              </td>
+              <td>{signed(stepsCredited)}</td>
             </tr>
           )}
           <tr class="total">
@@ -146,4 +173,12 @@ function TargetBody({ t, onClose }: { t: DayTargets; onClose: () => void }) {
       </button>
     </>
   );
+}
+
+function sessionNote(s: SessionState): string {
+  const { session, status, entry } = s;
+  const level = session.intensity !== 'normal' ? `, ${INTENSITY_LABELS[session.intensity].toLowerCase()}` : '';
+  if (status === 'done' && entry) return `erledigt: ${entry.durationMin} min, ${entry.kcalManual ? 'Wert von der Uhr' : 'Netto-kcal geschätzt'}`;
+  if (status === 'skipped') return 'fällt heute aus';
+  return `geplant: ${session.durationMin} min${level}, ${session.kcal != null ? 'Wert von der Uhr' : 'Netto-kcal geschätzt'}`;
 }

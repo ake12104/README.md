@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { calcBmr, computeDayTargets, dayTypeFor, PHASES } from '../src/core/targets';
-import { resolveActivityRoles } from '../src/core/activities';
+import { resolveDayActivities } from '../src/core/activities';
 import { activity, ctx, plan, profile, goals, TODAY } from './helpers';
 import { addDays } from '../src/core/dates';
 
@@ -78,12 +78,13 @@ describe('BMR & Tagesziele', () => {
 });
 
 describe('Rollen-Auflösung', () => {
-  it('nur die erste passende Einheit am Trainingstag ist Haupttraining', () => {
-    const res = resolveActivityRoles([activity(TODAY, 'krafttraining', 300, 1), activity(TODAY, 'krafttraining', 300, 2)], 'training', plan().session);
-    expect(res.map((r) => r.countsAsMain)).toEqual([true, false]);
+  const sessions = plan().days[0]; // Montag: Krafttraining 60 min
+  it('nur die erste passende Aktivität ersetzt die geplante Einheit', () => {
+    const res = resolveDayActivities([activity(TODAY, 'krafttraining', 300, 1), activity(TODAY, 'krafttraining', 300, 2)], sessions);
+    expect(res.activities.map((r) => r.countsAsMain)).toEqual([true, false]);
   });
   it('explizite Rollen werden respektiert', () => {
-    const res = resolveActivityRoles([activity(TODAY, 'joggen', 300, 1, 'main'), activity(TODAY, 'krafttraining', 300, 2, 'extra')], 'training', plan().session);
-    expect(res.map((r) => r.extraKcal)).toEqual([0, 300]);
+    const res = resolveDayActivities([activity(TODAY, 'joggen', 300, 1, 'main'), activity(TODAY, 'krafttraining', 300, 2, 'extra')], sessions);
+    expect(res.activities.map((r) => r.extraKcal)).toEqual([0, 300]);
   });
 });

@@ -21,16 +21,22 @@ schreibe keine Dateien.
 2. BMR: Mifflin-St Jeor `10·w + 6,25·cm − 5·Alter + 5` (Mann) / `− 161` (Frau); bei `bmrFormula: "katch"` und KFA:
    `370 + 21,6·w·(1 − KFA/100)`.
 3. PAL (Alltag ohne Training): sedentary 1,20 · light 1,35 · moderate 1,50 · active 1,65 · very_active 1,80.
-4. Tagestyp: `days[datum].dayType` sonst `plan.weekdays[(Wochentag+6)%7]` (Index 0 = Montag).
-5. Trainings-Bonus = `goals.trainingKcalOverride` ?? `max(0, MET−1)·w·Dauer/60` des Haupttrainings.
+4. Tagestyp: `days[datum].dayType`, sonst Trainingstag, wenn `plan.days[(Wochentag+6)%7]` Einheiten hat (Index 0 = Montag).
+   Einheiten des Tages: am Ruhetag keine; am Trainingstag `plan.days[wd]`, bei leerem Wochentag die Einheiten des ersten
+   Trainingstags im Plan. Ältere Exporte (`schemaVersion` 1, `plan.weekdays` + `plan.session`) erst gedanklich umwandeln:
+   je Trainingstag eine Einheit, `kcal = goals.trainingKcalOverride`.
+5. Trainings-Bonus = Summe der Einheiten: `skipped` (in `days[datum].skipped`) → 0; per Aktivität erledigt → deren `kcal`
+   (Eintrag mit `planSessionId`, sonst erste Aktivität derselben Art – gleiche `activityId` oder beide Kraft);
+   sonst `kcal` laut Uhr ?? `max(0, MET·f − 1)·w·Dauer/60` mit f = 0,8 Locker / 1,0 Normal / 1,2 Hart.
 6. `kcal = max(Untergrenze, Erhaltung·(1+kcalOffsetPct/100) + Korrektur(Tag))`. Korrektur(Tag) = `autopilot.adjustKcal`
    für heute; für **vergangene** Tage der damalige Stand: `adjustBefore` der ersten späteren `history`-Prüfung
    (rückgängig gemachte `adjust`-Einträge überspringen) – so wird jeder Tag gegen sein damaliges Ziel bewertet.
    Rundung: kcal auf 10, Makros auf 1 g, erst am Ende.
    Untergrenze = `max(1500 Mann / 1200 Frau, 0,65 · BMR · PAL)`; Protein = `proteinPerKg·w` (an allen Tagen gleich);
    Fett = `fatPerKg·w` (+ Anteil der Trainings-Mehr-kcal laut `trainingExtraCarbPct`); KH = Rest/4.
-7. Extra-Sport (Aktivitäten, die nicht das Haupttraining des Trainingstags sind) × `extraActivityCreditPct`/100
-   kommt obendrauf (überwiegend als KH).
+7. Extra = (kcal aller Aktivitäten, die keiner Einheit zugeordnet sind + Schritt-kcal) × `extraActivityCreditPct`/100
+   kommt obendrauf (überwiegend als KH). Schritt-kcal = `max(0, days[datum].steps − Basis)·0,0004·w`, Basis =
+   `profile.stepBase` ?? sedentary 4.000 · light 6.500 · moderate 10.000 · active 13.000 · very_active 15.000.
 8. Rest = Ziel − Summe `nutrients` aller Food-Einträge des Tages (negative Werte als 0 behandeln, aber Überschreitung nennen).
 
 ## Aufgabe A – „Was soll ich noch essen?“

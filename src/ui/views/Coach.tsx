@@ -11,7 +11,7 @@ import { MEAL_TEMPLATES } from '../../core/meal-templates';
 import { roundNutrients, scaleNutrients, sumNutrients } from '../../core/nutrition';
 import { weeklyReview } from '../../core/review';
 import { computeDayTargets, defaultAutopilot } from '../../core/targets';
-import { logFoods, setEntriesDeleted } from '../../data/store';
+import { logFoods, setCoachPrefs, setEntriesDeleted } from '../../data/store';
 import type { MealSuggestionsAi } from '../../ai/features';
 import { aiModel, withAi } from '../ai';
 import { toastUndo } from '../dialogs';
@@ -170,6 +170,8 @@ function AiIdeas({ gap, slot, dayType, minutes, disabled, today }: { gap: Nutrie
   const data = useData();
   const [busy, setBusy] = useState(false);
   const [res, setRes] = useState<MealSuggestionsAi | null>(null);
+  const savedPrefs = data.settings?.coachPrefs ?? '';
+  const [prefs, setPrefs] = useState(savedPrefs);
   const abort = useRef<AbortController | null>(null);
   useEffect(() => () => abort.current?.abort(), []);
   const mine = useMemo(() => new Map(data.foods.filter((f) => !f.deleted).map((f) => [f.id, f])), [data.foods]);
@@ -180,8 +182,9 @@ function AiIdeas({ gap, slot, dayType, minutes, disabled, today }: { gap: Nutrie
     abort.current = ac;
     setBusy(true);
     const time = `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+    if (prefs.trim() !== savedPrefs) setCoachPrefs(prefs);
     const out = await withAi(
-      (ai) => ai.suggestMealsAi({ gap, mealLabel: MEAL_LABELS[slot], timeLabel: time, dayType, foods: [...mine.values()], model: aiModel(), signal: ac.signal }),
+      (ai) => ai.suggestMealsAi({ gap, mealLabel: MEAL_LABELS[slot], timeLabel: time, dayType, foods: [...mine.values()], prefs: prefs.trim(), model: aiModel(), signal: ac.signal }),
       ac.signal,
     );
     if (!ac.signal.aborted) {
@@ -212,6 +215,24 @@ function AiIdeas({ gap, slot, dayType, minutes, disabled, today }: { gap: Nutrie
 
   return (
     <div class="stack">
+      <details class="more" open={!!savedPrefs}>
+        <summary>
+          Vorlieben & No-Gos{savedPrefs ? `: ${savedPrefs.length > 40 ? `${savedPrefs.slice(0, 40)} …` : savedPrefs}` : ''} <Icon.chevronDown />
+        </summary>
+        <div class="stack-sm" style={{ marginTop: '8px' }}>
+          <textarea
+            class="input"
+            rows={2}
+            maxLength={500}
+            value={prefs}
+            placeholder="z. B. vegetarisch, keine Pilze, laktosefrei"
+            aria-label="Vorlieben und No-Gos für KI-Ideen"
+            onInput={(e) => setPrefs(e.currentTarget.value)}
+            onBlur={() => prefs.trim() !== savedPrefs && setCoachPrefs(prefs)}
+          />
+          <p class="field-hint">Gilt für die KI-Ideen und wird nur zusammen mit der Anfrage an die KI geschickt.</p>
+        </div>
+      </details>
       <button type="button" class="btn" onClick={run} disabled={busy || disabled}>
         {busy ? <span class="spinner" aria-hidden="true" /> : <Icon.bolt />} {res ? 'Neue KI-Ideen' : 'KI-Ideen dazu'}
       </button>

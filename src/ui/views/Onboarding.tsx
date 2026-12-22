@@ -2,14 +2,15 @@
 import { useMemo, useState } from 'preact/hooks';
 import type { ActivityLevel, PhaseId } from '../../types';
 import { addDays } from '../../core/dates';
-import { computeDayTargets, defaultGoals, defaultPlan, PHASES } from '../../core/targets';
+import { computeDayTargets, defaultGoals, defaultPlan, PHASES, planWeekTargets } from '../../core/targets';
 import { readExportFile } from '../../data/backup';
 import { completeOnboarding, importData, loadDemoData } from '../../data/store';
 import { toast } from '../dialogs';
 import { fmtInt } from '../format';
 import { useToday } from '../hooks';
 import { Icon } from '../components/Icons';
-import { ActivityLevelPicker, BodyFields, bodyErrors, PhasePicker, PlanEditor, type BodyDraft, type PlanDraft } from '../components/ProfileForms';
+import { ActivityLevelPicker, BodyFields, bodyErrors, PhasePicker, type BodyDraft } from '../components/ProfileForms';
+import { PlanEditor, PlanWeekPreview, type PlanDays } from '../components/PlanEditor';
 
 const STEPS = ['Körperdaten', 'Alltag', 'Phase', 'Training', 'Fertig'] as const;
 
@@ -19,10 +20,7 @@ export function Onboarding() {
   const [body, setBody] = useState<BodyDraft>({ sex: 'male', birthDate: addDays(today, -30 * 365 - 7), heightCm: null, weightKg: null, bodyFatPct: null, bmrFormula: 'mifflin' });
   const [level, setLevel] = useState<ActivityLevel>('light');
   const [phase, setPhase] = useState<PhaseId>('maintain');
-  const [plan, setPlan] = useState<PlanDraft>(() => {
-    const p = defaultPlan(0);
-    return { weekdays: p.weekdays, session: p.session };
-  });
+  const [plan, setPlan] = useState<PlanDays>(() => defaultPlan(0).days);
   const [busy, setBusy] = useState(false);
   const errors = bodyErrors(body, today);
   const [showErrors, setShowErrors] = useState(false);
@@ -38,16 +36,16 @@ export function Onboarding() {
   const preview = useMemo(() => {
     if (step < 4) return null;
     const ctx = {
-      profile: { ...profile, updatedAt: 0 }, goals: defaultGoals(phase, today, 0), plan: { ...plan, updatedAt: 0 },
+      profile: { ...profile, updatedAt: 0 }, goals: defaultGoals(phase, today, 0), plan: { days: plan, updatedAt: 0 },
       autopilot: null, weighIns: [], days: [], entries: [],
     };
-    return { rest: computeDayTargets(ctx, today, 'rest'), training: computeDayTargets(ctx, today, 'training') };
+    return { rest: computeDayTargets(ctx, today, 'rest'), training: computeDayTargets(ctx, today, 'training'), week: planWeekTargets(ctx, today) };
   }, [step, profile, phase, plan, today]);
 
   const next = () => {
     if (step === 0 && errors.length) return setShowErrors(true);
     if (step < STEPS.length - 1) setStep(step + 1);
-    else completeOnboarding({ profile, phase, plan });
+    else completeOnboarding({ profile, phase, plan: { days: plan } });
     window.scrollTo({ top: 0 });
   };
 
@@ -178,7 +176,7 @@ export function Onboarding() {
       {step === 3 && (
         <>
           <h1>Trainingsplan</h1>
-          <p class="muted">Fester Wochenplan – einzelne Tage kannst du auf „Heute“ umschalten.</p>
+          <p class="muted">Fester Wochenplan mit einer oder mehreren Einheiten pro Tag. Einzelne Tage schaltest du später auf „Heute“ um.</p>
           <PlanEditor value={plan} onChange={setPlan} weightKg={profile.weightKg} />
         </>
       )}
@@ -192,6 +190,7 @@ export function Onboarding() {
             <TargetTile title="Ruhetag" t={preview.rest} />
             <TargetTile title="Trainingstag" t={preview.training} />
           </div>
+          <PlanWeekPreview targets={preview.week} />
           <div class="note">
             <Icon.info />
             <p>Tipp: 2–3× pro Woche morgens nüchtern wiegen. Je mehr Wiegungen, desto genauer der Autopilot.</p>
